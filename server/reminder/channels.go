@@ -598,10 +598,21 @@ func sendChannel(ctx context.Context, db *gorm.DB, channel string, userID uint, 
 }
 
 func notificationBody(item Reminder) string {
+	body := ""
 	if item.DueAt != nil {
-		return "计划时间：" + item.DueAt.In(shanghai()).Format("01月02日 15:04")
+		body = "计划时间：" + item.DueAt.In(shanghai()).Format("01月02日 15:04")
+	} else {
+		body = "你有一条新的提醒"
 	}
-	return "你有一条新的提醒"
+	// 限次循环带上进度，通知里就能看出这是第几次、还剩几次。
+	if item.RepeatCount > 0 {
+		done := item.RepeatDone + 1
+		if done > item.RepeatCount {
+			done = item.RepeatCount
+		}
+		body += fmt.Sprintf("（第 %d/%d 次）", done, item.RepeatCount)
+	}
+	return body
 }
 
 func emailConfigured(db *gorm.DB) bool {

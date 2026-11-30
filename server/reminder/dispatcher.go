@@ -188,6 +188,15 @@ func scheduleRepeatNotify(tx *gorm.DB, item Reminder, job DeliveryJob) error {
 	if item.RepeatNotifyMinutes <= 0 || item.DueAt == nil {
 		return nil
 	}
+	// 次数上限：一条 occurrence 催办够 N 次就停，不再往链条后面排。0 表示
+	// 不限（只在完成 / 编辑 / 删除时停）。
+	if item.RepeatNotifyCount > 0 {
+		// 到点那次不算「催办」，只数之后追加的通知，所以「再提醒 1 次」
+		// 就是到点 + 一次追加，用户看到的总通知数是 2。
+		if extra := repeatNotifySent(tx, item) - 1; extra >= item.RepeatNotifyCount {
+			return nil
+		}
+	}
 	next := job.ScheduledFor.Add(time.Duration(item.RepeatNotifyMinutes) * time.Minute)
 	// 逾期一段时间后才开启/重建链条时，被跳过的间隔不再逐个补发（避免一次性
 	// 轰炸一串过期通知），直接从现在起排下一个完整间隔。
@@ -210,6 +219,47 @@ func scheduleRepeatNotify(tx *gorm.DB, item Reminder, job DeliveryJob) error {
 			"last_error_message": "", "external_message_id": "",
 		}),
 	}).Create(&nextJob).Error
+}
+
+// repeatNotifySent counts the notices already delivered for the current
+// occurrence: the on-time job at DueAt plus every chain job after it. The
+// window always starts at DueAt (not at the job that just fired, otherwise
+// each chain job would only ever see itself), and ends at the next occurrence
+// so a repeating reminder never counts the next series' notices.
+func repeatNotifySent(tx *gorm.DB, item Reminder) int {
+	if item.DueAt == nil {
+		return 0
+	}
+	lower := item.DueAt.UTC()
+	upper := occurrenceEnd(item)
+	if upper.IsZero() {
+		return 0
+	}
+	var count int64
+	if err := tx.Model(&DeliveryJob{}).
+		Where("reminder_id = ? AND user_id = ? AND status = ? AND scheduled_for >= ? AND scheduled_for < ?",
+			item.ID, item.UserID, "succeeded", lower, upper).
+		Count(&count).Error; err != nil {
+		return 0
+	}
+	return int(count)
+}
+
+// occurrenceEnd returns the exclusive upper bound of one occurrence's chain:
+// the next due time for repeating reminders, otherwise the point where the
+// configured number of notices must have been used up.
+func occurrenceEnd(item Reminder) time.Time {
+	if item.RepeatNotifyCount <= 0 {
+		return time.Time{}
+	}
+	span := time.Duration(item.RepeatNotifyCount+1) * time.Duration(item.RepeatNotifyMinutes) * time.Minute
+	upper := item.DueAt.UTC().Add(span)
+	if item.DueAt != nil && item.RepeatRule != "" && item.RepeatRule != "none" {
+		if next, err := nextOccurrenceWithCalendar(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor, item.RepeatInterval); err == nil && next.Before(upper) {
+			return next.UTC()
+		}
+	}
+	return upper
 }
 
 func sameInstant(a, b time.Time) bool {

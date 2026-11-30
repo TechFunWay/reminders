@@ -68,7 +68,7 @@
                 <span class="min-w-0 truncate">{{ item.list_name }}</span>
                 <template v-if="item.repeat_rule !== 'none'">
                   <span class="h-1 w-1 shrink-0 rounded-full bg-border"></span>
-                  <span class="shrink-0">{{ item.calendar === 'lunar' ? `农历${ruleLabel(item.repeat_rule)}` : ruleLabel(item.repeat_rule) }}</span>
+                  <span class="shrink-0">{{ repeatBadge(item) }}</span>
                 </template>
               </p>
             </button>
@@ -245,6 +245,15 @@ function priorityClass(priority: number) {
 }
 function ruleLabel(rule: string) {
   return ({ daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' } as Record<string, string>)[rule] || '循环'
+}
+// 与列表页徽标同一口径：间隔大于 1 显示「每 N 天/周/月/年」，限次再补「·共 N 次」。
+function repeatBadge(item: ReminderItem) {
+  const unit = ({ daily: '天', weekly: '周', monthly: '月', yearly: '年' } as Record<string, string>)[item.repeat_rule] || '次'
+  const interval = item.repeat_interval || 1
+  const every = interval > 1 ? `每${interval}${unit}` : ruleLabel(item.repeat_rule)
+  const lunar = item.calendar === 'lunar' ? '农历' : ''
+  const total = item.repeat_count > 0 ? `·共${item.repeat_count}次` : ''
+  return `${lunar}${every}${total}`
 }
 function nodeClass(key: string) {
   if (key === todayKey.value) return 'tl-node-today'

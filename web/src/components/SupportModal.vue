@@ -106,6 +106,7 @@ const customAmount = ref<number | ''>('')
 const amount = ref<number>(0)
 
 function openAmount() {
+  support.markSupportedIntent()
   amountDialog.value = true
   customAmount.value = ''
   amount.value = 0

@@ -187,7 +187,7 @@ func TestCompleteLunarMonthlyDayThirtySkipsShortMonths(t *testing.T) {
 	loc := shanghai()
 	// 农历三十：从 2026-09-25（八月三十? 实际八月十五，这里直接用三十锚点验证跳月）
 	// 锚点三十：农历 2026-08-30 若存在则落在其中，否则回退廿九。
-	got, err := lunar.NextMonthlyOccurrence(30, time.Date(2026, time.September, 26, 8, 0, 0, 0, loc), loc)
+	got, err := lunar.NextMonthlyOccurrence(30, time.Date(2026, time.September, 26, 8, 0, 0, 0, loc), loc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

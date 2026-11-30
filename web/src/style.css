@@ -39,7 +39,7 @@ textarea {
     radial-gradient(at 100% 0%, rgb(var(--color-accent) / 0.1) 0px, transparent 50%);
 }
 
-@media (hover: none) and (pointer: coarse) {
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
   body {
     background-attachment: scroll;
   }
@@ -79,6 +79,15 @@ textarea {
     @apply bg-surface/90 dark:bg-surface/70 backdrop-blur-xl border border-border shadow-card;
   }
 
+  /* 弹窗容器（Modal / ConfirmDialog / QrcodeDialog 共用）。
+     暗色主题下 surface 与 background 的对比度只有 1.08，几乎同色，只有一层
+     shadow-xl 根本看不出边界。这里统一补一圈比 surface 亮一档的边框，
+     并加深外阴影，暗色下弹窗边缘才立得起来。 */
+  .dialog-panel {
+    @apply bg-surface text-foreground shadow-xl border border-border;
+    @apply dark:border-gray-600 dark:shadow-[0_24px_60px_-12px_rgba(0,0,0,0.75),0_0_0_1px_rgba(255,255,255,0.06)];
+  }
+
   /* 弹窗专用不透明表面：移动端禁用了 backdrop-blur（见上方媒体查询），
      半透明表面叠在明亮内容（如收款码）上会直接透底、无法阅读，
      因此浮层弹窗必须用不透明背景。 */
@@ -90,7 +99,7 @@ textarea {
      tailwind.config so swapping the brand CSS variables reskins this.
      移动端先收紧内边距，sm 起恢复桌面尺寸。 */
   .btn-brand {
-    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-brand-gradient text-white text-sm font-semibold shadow-glow hover:brightness-110 active:scale-[0.98] disabled:opacity-60 disabled:pointer-events-none transition-all sm:px-4 sm:py-2.5;
+    @apply inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-xl bg-brand-gradient text-white text-sm font-semibold shadow-glow hover:brightness-110 active:scale-[0.98] disabled:opacity-60 disabled:pointer-events-none transition-[transform,box-shadow,filter] sm:px-4 sm:py-2.5;
   }
 
   .btn-ghost {
@@ -98,7 +107,7 @@ textarea {
   }
 
   .input-field {
-    @apply w-full px-3 py-2 rounded-xl border border-input bg-surface/80 dark:bg-surface/5 text-foreground placeholder-muted-foreground focus:ring-4 focus:ring-brand-500/15 focus:border-brand-500 outline-none transition-all sm:px-4 sm:py-2.5;
+    @apply w-full px-3 py-2 rounded-xl border border-input bg-surface/80 dark:bg-surface/5 text-foreground placeholder-muted-foreground focus:ring-4 focus:ring-brand-500/15 focus:border-brand-500 outline-none transition-colors sm:px-4 sm:py-2.5;
   }
 
   .badge {
@@ -113,7 +122,7 @@ textarea {
 
   /* Premium gradient button with a light sweep on hover */
   .btn-premium {
-    @apply relative overflow-hidden w-full py-2.5 sm:py-3 px-4 rounded-xl bg-brand-gradient text-white font-semibold shadow-glow active:scale-[0.98] disabled:opacity-60 disabled:pointer-events-none transition-all flex items-center justify-center gap-2;
+    @apply relative overflow-hidden w-full py-2.5 sm:py-3 px-4 rounded-xl bg-brand-gradient text-white font-semibold shadow-glow active:scale-[0.98] disabled:opacity-60 disabled:pointer-events-none transition-[transform,box-shadow,filter] flex items-center justify-center gap-2;
   }
   .btn-premium::after {
     content: '';

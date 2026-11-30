@@ -88,7 +88,7 @@ func TestNextOccurrenceAdvancesYearly(t *testing.T) {
 	loc := fixedCST()
 	anchor := Date{Year: 1990, Month: 8, Day: 15}
 	from := time.Date(2026, 9, 20, 8, 30, 0, 0, loc)
-	got, err := NextOccurrence(anchor, from, loc)
+	got, err := NextOccurrence(anchor, from, loc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestNextOccurrenceAdvancesYearly(t *testing.T) {
 		t.Fatalf("expected %v, got %v", want, got)
 	}
 	// 再完成一次应推进到 2027 年的八月十五。
-	next, err := NextOccurrence(anchor, got, loc)
+	next, err := NextOccurrence(anchor, got, loc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestNextOccurrenceBeforeDateUsesSameYear(t *testing.T) {
 	loc := fixedCST()
 	anchor := Date{Year: 2000, Month: 8, Day: 15}
 	from := time.Date(2026, 1, 1, 9, 0, 0, 0, loc)
-	got, err := NextOccurrence(anchor, from, loc)
+	got, err := NextOccurrence(anchor, from, loc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestNextOccurrenceLunarTwelfthMonthAcrossGregorianYear(t *testing.T) {
 	// 腊月初八锚点：2026 年 1 月已过腊月初八（2026-01-26 属乙巳年腊月初八，未来），验证落在当年。
 	anchor := Date{Year: 2000, Month: 12, Day: 8}
 	from := time.Date(2026, 9, 1, 8, 0, 0, 0, loc)
-	got, err := NextOccurrence(anchor, from, loc)
+	got, err := NextOccurrence(anchor, from, loc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +140,7 @@ func TestNextOccurrenceLeapMonthAnchorWithoutLeapYear(t *testing.T) {
 	loc := fixedCST()
 	anchor := Date{Year: 2025, Month: -6, Day: 15}
 	from := time.Date(2026, 9, 20, 8, 0, 0, 0, loc)
-	got, err := NextOccurrence(anchor, from, loc)
+	got, err := NextOccurrence(anchor, from, loc, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

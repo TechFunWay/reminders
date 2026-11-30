@@ -51,15 +51,28 @@ type Reminder struct {
 	LunarAnchor string `gorm:"size:8" json:"lunar_anchor,omitempty"`
 	// RepeatNotifyMinutes re-notifies an uncompleted reminder on a fixed
 	// interval after each due time; 0 disables the behaviour.
-	RepeatNotifyMinutes int               `gorm:"not null;default:0" json:"repeat_notify_minutes"`
-	CompletedAt         *time.Time        `gorm:"index:idx_reminders_user_completed" json:"completed_at"`
-	SnoozedUntil        *time.Time        `json:"snoozed_until"`
-	Position            int               `gorm:"not null;default:0" json:"position"`
-	Version             uint              `gorm:"not null;default:1" json:"version"`
-	CreatedAt           time.Time         `json:"created_at"`
-	UpdatedAt           time.Time         `json:"updated_at"`
-	DeletedAt           *time.Time        `gorm:"index" json:"-"`
-	Channels            []ReminderChannel `gorm:"foreignKey:ReminderID" json:"-"`
+	RepeatNotifyMinutes int `gorm:"not null;default:0" json:"repeat_notify_minutes"`
+	// RepeatInterval is the multiplier of RepeatRule: 1 means "every day /
+	// week / month / year", 3 means "every 3 days" and so on. Stored 1 for
+	// every non-repeating reminder; older rows migrated with the default 1.
+	RepeatInterval int `gorm:"not null;default:1" json:"repeat_interval"`
+	// RepeatCount caps how many occurrences the series has in total; 0 means
+	// it repeats forever. RepeatDone counts the occurrences already completed
+	// in the current series and is what "第 2/5 次" is rendered from.
+	RepeatCount int `gorm:"not null;default:0" json:"repeat_count"`
+	RepeatDone  int `gorm:"not null;default:0" json:"repeat_done"`
+	// RepeatNotifyCount caps how many times one occurrence re-notifies before
+	// the chain stops on its own; 0 means unlimited (stop only on completion,
+	// edit or delete).
+	RepeatNotifyCount int               `gorm:"not null;default:0" json:"repeat_notify_count"`
+	CompletedAt       *time.Time        `gorm:"index:idx_reminders_user_completed" json:"completed_at"`
+	SnoozedUntil      *time.Time        `json:"snoozed_until"`
+	Position          int               `gorm:"not null;default:0" json:"position"`
+	Version           uint              `gorm:"not null;default:1" json:"version"`
+	CreatedAt         time.Time         `json:"created_at"`
+	UpdatedAt         time.Time         `json:"updated_at"`
+	DeletedAt         *time.Time        `gorm:"index" json:"-"`
+	Channels          []ReminderChannel `gorm:"foreignKey:ReminderID" json:"-"`
 }
 
 type ReminderChannel struct {

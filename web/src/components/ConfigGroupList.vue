@@ -35,7 +35,10 @@
             <div class="text-xs text-muted-foreground mt-1">{{ item.description || '—' }}</div>
           </div>
           <div class="flex items-center gap-2 sm:w-80">
-            <!-- bool: accessible toggle switch -->
+            <!-- bool: accessible toggle switch
+                 轨道 44×24、旋钮 20。旋钮必须 absolute 贴边：原来用 inline-block + mt-0.5，
+                 按钮的默认居中让旋钮在关闭态从 12px 起步（左右都不贴边），
+                 开启态 translate-x-5 后右边缘落到 52px，溢出 44px 轨道 8px。 -->
             <button
               v-if="item.type === 'bool'"
               type="button"
@@ -45,15 +48,15 @@
               :disabled="getSaving(item)"
               @click="toggleAndSaveBool(item)"
               :class="[
-                'w-11 h-6 rounded-full transition-colors shrink-0 focus:outline-none focus:ring-4 focus:ring-brand-500/20',
+                'relative w-11 h-6 rounded-full transition-colors shrink-0 focus:outline-none focus:ring-4 focus:ring-brand-500/20',
                 getEditValue(item) === 'true' ? 'bg-brand-500' : 'bg-muted',
                 getSaving(item) ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer',
               ]"
             >
               <span
                 :class="[
-                  'inline-block w-5 h-5 rounded-full bg-white shadow transform transition-transform mt-0.5',
-                  getEditValue(item) === 'true' ? 'translate-x-5' : 'translate-x-0.5',
+                  'absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform',
+                  getEditValue(item) === 'true' ? 'translate-x-5' : 'translate-x-0',
                 ]"
               ></span>
             </button>

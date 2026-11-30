@@ -20,7 +20,7 @@
         :placeholder="placeholder"
         :autofocus="shouldAutofocus || undefined"
         :class="[
-          'w-full py-3 rounded-xl bg-white/[0.04] border border-white/10 text-white placeholder-white/30 focus:bg-white/[0.07] focus:border-brand-400/70 focus:ring-4 focus:ring-brand-500/20 outline-none transition-colors duration-150',
+          'w-full py-3 rounded-xl bg-white/[0.04] border border-white/10 text-base sm:text-sm text-white placeholder-white/30 focus:bg-white/[0.07] focus:border-brand-400/70 focus:ring-4 focus:ring-brand-500/20 outline-none transition-colors duration-150',
           $slots.icon ? 'pl-11' : 'pl-4',
           isPassword ? 'pr-11' : 'pr-4',
         ]"

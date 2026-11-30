@@ -143,8 +143,7 @@
       </header>
 
       <main class="px-4 pb-[calc(4.25rem+env(safe-area-inset-bottom))] pt-2.5 sm:px-6 sm:pt-6 lg:px-8 lg:pb-10 xl:px-10">
-        <!-- 赞赏横幅：管理员可见；关闭不持久化，刷新后再次出现；
-             支持过当前版本后隐藏，应用升级到新版本后再次出现 -->
+        <!-- 赞赏横幅：管理员可见；点击或关闭后本版本隐藏，升级到新版本后再次显示 -->
         <div v-if="supportStore.bannerVisible" class="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs sm:mb-3 sm:rounded-2xl sm:px-4 sm:py-3 sm:text-sm">
           <span class="min-w-0 truncate text-foreground">
             ❤ <button class="font-semibold text-brand-600 hover:underline dark:text-brand-300" @click="supportStore.open()">请作者喝杯咖啡</button><span class="hidden sm:inline"> 如果这个应用对你有帮助，欢迎（不赞赏不影响任何功能）。</span>

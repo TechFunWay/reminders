@@ -68,9 +68,16 @@ func ToSolar(year, month, day int, loc *time.Location) (time.Time, error) {
 // year is only a fallback for validation; the search always starts from the
 // lunar year that contains from, because a late lunar month (e.g. the twelfth)
 // recurs before the anchor's Gregorian anniversary would.
-func NextOccurrence(anchor Date, from time.Time, loc *time.Location) (time.Time, error) {
+//
+// interval > 1 skips whole lunar years: "每 3 年（农历）" counts the series by
+// lunar year, so a leap month in between never shifts the anniversary.
+func NextOccurrence(anchor Date, from time.Time, loc *time.Location, interval int) (time.Time, error) {
+	if interval < 1 {
+		interval = 1
+	}
 	startLunarYear := FromTime(from.In(loc)).Year
-	for lunarYear := startLunarYear; lunarYear <= startLunarYear+200; lunarYear++ {
+	for step := 0; step <= 200; step += interval {
+		lunarYear := startLunarYear + step
 		gregorian, err := ToSolar(lunarYear, anchor.Month, anchor.Day, loc)
 		if err != nil {
 			return time.Time{}, err
@@ -87,8 +94,12 @@ func NextOccurrence(anchor Date, from time.Time, loc *time.Location) (time.Time,
 // NextMonthlyOccurrence returns the next Gregorian day whose lunar day equals
 // lunarDay, strictly after from, keeping from's time-of-day. Day 30 falls
 // back to the month's last day when a lunar month only has 29. The search
-// walks forward one lunar month at a time from the month containing from.
-func NextMonthlyOccurrence(lunarDay int, from time.Time, loc *time.Location) (time.Time, error) {
+// walks forward one lunar month at a time from the month containing from;
+// interval > 1 skips whole lunar months ("每 2 个月（农历）").
+func NextMonthlyOccurrence(lunarDay int, from time.Time, loc *time.Location, interval int) (time.Time, error) {
+	if interval < 1 {
+		interval = 1
+	}
 	start := FromTime(from.In(loc))
 	// Negative months denote leap months; walking ±1 through the signed
 	// month number skips in and out of leap months naturally.
@@ -101,8 +112,11 @@ func NextMonthlyOccurrence(lunarDay int, from time.Time, loc *time.Location) (ti
 				return withTime, nil
 			}
 		}
-		year, next := nextLunarMonth(start.Year, start.Month)
-		start = Date{Year: year, Month: next, Day: 1}
+		year, month := start.Year, start.Month
+		for step := 0; step < interval; step++ {
+			year, month = nextLunarMonth(year, month)
+		}
+		start = Date{Year: year, Month: month, Day: 1}
 	}
 	return time.Time{}, errNoOccurrence
 }

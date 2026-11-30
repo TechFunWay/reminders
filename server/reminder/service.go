@@ -34,6 +34,14 @@ type SaveReminderInput struct {
 	// is normalized to RepeatRule=yearly + Calendar=lunar on save.
 	Calendar string   `json:"calendar"`
 	Channels []string `json:"channels"`
+	// RepeatInterval multiplies RepeatRule: 3 with "daily" means every three
+	// days. 0 or 1 both mean the plain rule ("每天" / "每周" / ...).
+	RepeatInterval int `json:"repeat_interval"`
+	// RepeatCount caps the series at this many occurrences; 0 = unlimited.
+	RepeatCount int `json:"repeat_count"`
+	// RepeatNotifyCount caps the re-notify chain at this many extra notices
+	// per occurrence; 0 = unlimited.
+	RepeatNotifyCount int `json:"repeat_notify_count"`
 	// RepeatNotifyMinutes re-notifies an uncompleted reminder on this interval
 	// (in minutes) after each due time; 0 disables it.
 	RepeatNotifyMinutes int `json:"repeat_notify_minutes"`
@@ -116,6 +124,24 @@ func validateReminderInput(in *SaveReminderInput) error {
 	if in.RepeatNotifyMinutes < 0 || in.RepeatNotifyMinutes > 60*24*31 {
 		return errors.New("过期提醒频率无效，最长 31 天")
 	}
+	if in.RepeatInterval < 0 || in.RepeatInterval > 365 {
+		return errors.New("循环间隔应在 1–365 之间")
+	}
+	if in.RepeatInterval == 0 {
+		in.RepeatInterval = 1
+	}
+	if in.RepeatCount < 0 || in.RepeatCount > 1000 {
+		return errors.New("循环次数应在 1–1000 次之间，0 表示不限")
+	}
+	if in.RepeatNotifyCount < 0 || in.RepeatNotifyCount > 1000 {
+		return errors.New("过期提醒次数应在 1–1000 次之间，0 表示不限")
+	}
+	// 没有循环规则时，间隔与次数上限都没有意义；清零保证存储口径一致，
+	// 也避免用户先把「每天×3」再改成「不重复」后残留一个假的系列上限。
+	if in.RepeatRule == "none" {
+		in.RepeatInterval = 1
+		in.RepeatCount = 0
+	}
 	if len(in.Channels) == 0 {
 		in.Channels = []string{ChannelInApp}
 	}
@@ -183,7 +209,9 @@ func createReminder(db *gorm.DB, userID uint, in SaveReminderInput) (ReminderDTO
 			UserID: userID, ListID: in.ListID, Title: in.Title, Notes: in.Notes,
 			Priority: in.Priority, DueAt: in.DueAt, AllDay: in.AllDay,
 			RepeatRule: in.RepeatRule, Calendar: in.Calendar, LunarAnchor: in.LunarAnchor,
-			RepeatNotifyMinutes: in.RepeatNotifyMinutes, Version: 1,
+			RepeatInterval: in.RepeatInterval, RepeatCount: in.RepeatCount,
+			RepeatNotifyMinutes: in.RepeatNotifyMinutes, RepeatNotifyCount: in.RepeatNotifyCount,
+			Version: 1,
 		}
 		if err := tx.Create(&created).Error; err != nil {
 			return err
@@ -229,6 +257,14 @@ func updateReminder(db *gorm.DB, userID, reminderID uint, in SaveReminderInput) 
 		existing.Calendar = in.Calendar
 		existing.LunarAnchor = in.LunarAnchor
 		existing.RepeatNotifyMinutes = in.RepeatNotifyMinutes
+		existing.RepeatNotifyCount = in.RepeatNotifyCount
+		// 循环规则或间隔被改动等于换了一条系列：已完成的次数清零重新计数，
+		// 否则「每 3 天 × 5 次」改成「每天 × 2 次」会立刻被判成已用完。
+		if existing.RepeatRule != in.RepeatRule || existing.RepeatInterval != in.RepeatInterval {
+			existing.RepeatDone = 0
+		}
+		existing.RepeatInterval = in.RepeatInterval
+		existing.RepeatCount = in.RepeatCount
 		existing.SnoozedUntil = nil
 		existing.Version++
 		if err := tx.Save(&existing).Error; err != nil {
@@ -490,19 +526,32 @@ func completeReminder(db *gorm.DB, userID, reminderID uint) (ReminderDTO, error)
 			return err
 		}
 		now := time.Now()
-		if item.RepeatRule != "" && item.RepeatRule != "none" && item.DueAt != nil {
+		// 次数上限到了（"共 5 次"已经完成 5 次）就当作一次性提醒结束，
+		// 不再推进；RepeatDone 保留下来供界面显示「已完成 5/5 次」。
+		seriesExhausted := item.RepeatCount > 0 && item.RepeatDone+1 >= item.RepeatCount
+		if item.RepeatRule != "" && item.RepeatRule != "none" && item.DueAt != nil && !seriesExhausted {
 			history := Completion{ReminderID: item.ID, UserID: userID, ScheduledFor: item.DueAt, CompletedAt: now, TitleSnapshot: item.Title}
 			if err := tx.Create(&history).Error; err != nil {
 				return err
 			}
-			next, err := nextOccurrenceWithCalendar(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor)
+			next, err := nextOccurrenceWithCalendar(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor, item.RepeatInterval)
 			if err != nil {
 				return err
 			}
 			item.DueAt = &next
 			item.CompletedAt = nil
 			item.SnoozedUntil = nil
+			item.RepeatDone++
 		} else {
+			if item.RepeatRule != "" && item.RepeatRule != "none" && item.DueAt != nil {
+				// 最后一期：同样记一条完成历史，否则「共 3 次」的第 3 次
+				// 会在完成记录里凭空消失。
+				history := Completion{ReminderID: item.ID, UserID: userID, ScheduledFor: item.DueAt, CompletedAt: now, TitleSnapshot: item.Title}
+				if err := tx.Create(&history).Error; err != nil {
+					return err
+				}
+				item.RepeatDone++
+			}
 			item.CompletedAt = &now
 		}
 		item.Version++
@@ -593,7 +642,10 @@ func snoozeReminder(db *gorm.DB, userID, reminderID uint, until time.Time) (Remi
 // recurrence never fails hard here: if the anchor is missing or unreadable
 // the reminder simply keeps its current due date, which leaves the delivery
 // jobs untouched.
-func nextOccurrenceWithCalendar(t time.Time, rule, calendar, anchor string) (time.Time, error) {
+func nextOccurrenceWithCalendar(t time.Time, rule, calendar, anchor string, interval int) (time.Time, error) {
+	if interval < 1 {
+		interval = 1
+	}
 	if calendar == "lunar" {
 		parsed, ok := parseLunarAnchor(anchor)
 		if !ok {
@@ -602,12 +654,12 @@ func nextOccurrenceWithCalendar(t time.Time, rule, calendar, anchor string) (tim
 		loc, _ := time.LoadLocation("Asia/Shanghai")
 		switch rule {
 		case "monthly":
-			return lunar.NextMonthlyOccurrence(parsed.Day, t, loc)
+			return lunar.NextMonthlyOccurrence(parsed.Day, t, loc, interval)
 		case "yearly":
-			return lunar.NextOccurrence(parsed, t, loc)
+			return lunar.NextOccurrence(parsed, t, loc, interval)
 		}
 	}
-	return nextOccurrence(t, rule), nil
+	return nextOccurrence(t, rule, interval), nil
 }
 
 // parseLunarAnchor decodes the stored "M:D" lunar anchor. A missing colon,
@@ -649,29 +701,38 @@ func normalizeLunarAnchor(anchor string, due time.Time) (string, error) {
 	return fmt.Sprintf("%d:%d", parsed.Month, parsed.Day), nil
 }
 
-func nextOccurrence(t time.Time, rule string) time.Time {
+// nextOccurrence advances one occurrence by rule × interval. Monthly and
+// yearly move straight to the target month and clamp the day once, so
+// "每 2 个月" from Jan 31 lands on Mar 31 instead of drifting through Feb 28.
+func nextOccurrence(t time.Time, rule string, interval int) time.Time {
+	if interval < 1 {
+		interval = 1
+	}
 	switch rule {
 	case "daily":
-		return t.AddDate(0, 0, 1)
+		return t.AddDate(0, 0, interval)
 	case "weekly":
-		return t.AddDate(0, 0, 7)
+		return t.AddDate(0, 0, 7*interval)
 	case "monthly":
-		day := t.Day()
-		firstNext := time.Date(t.Year(), t.Month()+1, 1, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
-		lastDay := time.Date(firstNext.Year(), firstNext.Month()+1, 0, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location()).Day()
-		if day > lastDay {
-			day = lastDay
-		}
-		return time.Date(firstNext.Year(), firstNext.Month(), day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+		return addMonthsClamped(t, interval)
 	case "yearly":
-		year := t.Year() + 1
-		day := t.Day()
-		lastDay := time.Date(year, t.Month()+1, 0, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location()).Day()
-		if day > lastDay {
-			day = lastDay
-		}
-		return time.Date(year, t.Month(), day, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+		return addMonthsClamped(t, 12*interval)
 	default:
 		return t
 	}
+}
+
+// addMonthsClamped moves t forward by months, keeping its wall-clock time and
+// clamping the day to the target month's last day (Jan 31 → Feb 28).
+func addMonthsClamped(t time.Time, months int) time.Time {
+	day := t.Day()
+	firstOfTarget := time.Date(t.Year(), t.Month()+time.Month(months), 1,
+		t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	lastDay := time.Date(firstOfTarget.Year(), firstOfTarget.Month()+1, 0,
+		t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location()).Day()
+	if day > lastDay {
+		day = lastDay
+	}
+	return time.Date(firstOfTarget.Year(), firstOfTarget.Month(), day,
+		t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
 }

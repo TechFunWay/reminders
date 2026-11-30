@@ -37,7 +37,12 @@ dist/
 .opencode/
 
 # Agent tools
+.omo/
+.playwright-mcp/
 memory/
+.claude/*
+!.claude/skills/
+.mimocode/
 
 # OS
 .DS_Store
@@ -60,3 +65,4 @@ tmp/*
 !tmp/.gitkeep
 
 # AI 工具本地目录
+.zcode/

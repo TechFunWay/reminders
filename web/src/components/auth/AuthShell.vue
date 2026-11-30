@@ -1,13 +1,15 @@
 <template>
   <div class="auth-root">
     <!-- Immersive background layers -->
-    <div class="bg-base"></div>
-    <div class="aurora aurora-1"></div>
-    <div class="aurora aurora-2"></div>
-    <div class="aurora aurora-3"></div>
-    <div class="grid-overlay"></div>
-    <div class="grain"></div>
-    <div class="vignette"></div>
+    <div class="auth-bg">
+      <div class="bg-base"></div>
+      <div class="aurora aurora-1"></div>
+      <div class="aurora aurora-2"></div>
+      <div class="aurora aurora-3"></div>
+      <div class="grid-overlay"></div>
+      <div class="grain"></div>
+      <div class="vignette"></div>
+    </div>
 
     <!-- Content -->
     <div class="auth-content relative z-10 flex flex-col items-center justify-center px-6 py-12">
@@ -73,6 +75,13 @@ const siteInitial = computed(() => (authStore.siteTitle || 'S').charAt(0).toUppe
 .auth-content {
   min-height: 100vh;
   min-height: 100dvh;
+}
+
+.auth-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 /* base radial wash */
@@ -243,6 +252,7 @@ const siteInitial = computed(() => (authStore.siteTitle || 'S').charAt(0).toUppe
   .grain,
   .card-glow {
     display: none;
+    filter: none;
   }
 
   .auth-card {

@@ -24,6 +24,10 @@ export interface ReminderItem {
   repeat_rule: string
   calendar: string
   lunar_anchor?: string
+  repeat_interval: number
+  repeat_count: number
+  repeat_done: number
+  repeat_notify_count: number
   completed_at: string | null
   snoozed_until: string | null
   version: number
@@ -46,6 +50,9 @@ export interface SaveReminderInput {
   repeat_rule?: string
   calendar?: string
   lunar_anchor?: string
+  repeat_interval?: number
+  repeat_count?: number
+  repeat_notify_count?: number
   channels?: ReminderChannel[]
   version?: number
 }

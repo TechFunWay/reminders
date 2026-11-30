@@ -65,10 +65,31 @@
               <LunarDatePicker v-if="quickDateOpen" v-model="quickDatePicked" with-time :anchor-el="quickDateAnchor" @commit="quickDateOpen = false" />
             </div>
             <label class="field-label">清单<select v-model.number="quick.list_id" class="compact-input"><option v-for="list in lists" :key="list.id" :value="list.id">{{ list.name }}</option></select></label>
-            <label class="field-label">重复<select v-model="quick.repeat_rule" class="compact-input"><option value="none">不重复</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="yearly">每年</option></select></label>
+            <div class="field-label">
+              循环频率
+              <RepeatRuleSelect
+                class="mt-1.5"
+                :rule="quick.repeat_rule || 'none'"
+                :interval="quick.repeat_interval ?? 1"
+                :count="quick.repeat_count ?? 0"
+                :done="0"
+                @update:rule="quick.repeat_rule = $event"
+                @update:interval="quick.repeat_interval = $event"
+                @update:count="quick.repeat_count = $event"
+              />
+            </div>
             <label class="field-label">备注<input v-model="quick.notes" class="compact-input" placeholder="可选" maxlength="5000" /></label>
             <label class="field-label">按农历循环<select v-model="quick.calendar" class="compact-input" @change="upgradeCalendarToYearly(quick)"><option value="solar">公历</option><option value="lunar">农历</option></select></label>
-            <label class="field-label">过期提醒频率<RepeatNotifySelect :model-value="quick.repeat_notify_minutes ?? 0" @update:model-value="quick.repeat_notify_minutes = $event" /></label>
+            <div class="field-label">
+              过期提醒频率
+              <RepeatNotifySelect
+                class="mt-1.5"
+                :model-value="quick.repeat_notify_minutes ?? 0"
+                :count-value="quick.repeat_notify_count ?? 0"
+                @update:model-value="quick.repeat_notify_minutes = $event"
+                @update:count-value="quick.repeat_notify_count = $event"
+              />
+            </div>
             <p v-if="quick.calendar === 'lunar'" class="text-[10px] leading-4 text-muted-foreground sm:col-span-2 lg:col-span-4">已按农历循环：提醒按所选日期的农历月/日重复，腊月三十遇小年自动改为除夕当天，闰月日期遇无闰月年份自动用对应平月。</p>
             <div class="sm:col-span-2 lg:col-span-4">
               <p class="field-label mb-2">通知方式</p>
@@ -119,11 +140,9 @@
           <svg v-if="item.completed_at" viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor"><path d="m6 12 4 4 8-9" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <button class="min-w-0 flex-1 text-left" @click="editItem(item)">
-          <div class="flex items-center gap-2">
-            <h3 class="truncate text-sm font-bold sm:text-[15px]">{{ item.title }}</h3>
-            <span v-if="item.priority" class="priority-mark" :class="`priority-${item.priority}`">{{ '!'.repeat(item.priority) }}</span>
-            <span v-if="item.repeat_rule !== 'none'" class="tiny-badge">{{ item.calendar === 'lunar' ? `农历${ruleLabel(item.repeat_rule)}` : ruleLabel(item.repeat_rule) }}</span>
-            <span v-if="item.repeat_notify_minutes" class="tiny-badge">过期提醒</span>
+          <div class="flex min-w-0 items-center gap-2">
+            <h3 class="min-w-0 truncate text-sm font-bold sm:text-[15px]">{{ item.title }}</h3>
+            <span v-if="item.priority" class="priority-mark shrink-0" :class="`priority-${item.priority}`">{{ '!'.repeat(item.priority) }}</span>
           </div>
           <p v-if="item.notes" class="mt-0.5 truncate text-xs text-muted-foreground sm:mt-1">{{ item.notes }}</p>
           <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground sm:mt-2">
@@ -135,6 +154,9 @@
             <span>{{ item.list_name }}</span>
             <span v-if="item.channels?.length" class="h-1 w-1 rounded-full bg-border"></span>
             <span v-if="item.channels?.length">{{ item.channels.map(channelName).join(' · ') }}</span>
+            <!-- 循环与催办徽标放在第二行：挤在标题旁边会把标题压成「每 3 天…」 -->
+            <span v-if="item.repeat_rule !== 'none'" class="tiny-badge">{{ repeatBadge(item) }}</span>
+            <span v-if="item.repeat_notify_minutes" class="tiny-badge">过期提醒</span>
           </div>
         </button>
         <div class="row-actions">
@@ -185,10 +207,31 @@
                 </div>
                 <label class="editor-field"><span>清单</span><select v-model.number="editing.list_id"><option v-for="list in lists" :key="list.id" :value="list.id">{{ list.name }}</option></select></label>
                 <label class="editor-field"><span>优先级</span><select v-model.number="editing.priority"><option :value="0">无</option><option :value="1">低</option><option :value="2">中</option><option :value="3">高</option></select></label>
-                <label class="editor-field"><span>重复</span><select v-model="editing.repeat_rule"><option value="none">不重复</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option><option value="yearly">每年</option></select></label>
+                <div class="editor-field col-span-2">
+                  <span>循环频率</span>
+                  <RepeatRuleSelect
+                    class="mt-1.5"
+                    :rule="editing.repeat_rule || 'none'"
+                    :interval="editing.repeat_interval ?? 1"
+                    :count="editing.repeat_count ?? 0"
+                    :done="editing.repeat_done ?? 0"
+                    @update:rule="editing.repeat_rule = $event"
+                    @update:interval="editing.repeat_interval = $event"
+                    @update:count="editing.repeat_count = $event"
+                  />
+                </div>
                 <label class="editor-field"><span>按农历循环</span><select v-model="editing.calendar" @change="upgradeCalendarToYearly(editing)"><option value="solar">公历</option><option value="lunar">农历</option></select></label>
-                <label class="editor-field"><span>过期提醒频率</span><RepeatNotifySelect :model-value="editing.repeat_notify_minutes ?? 0" @update:model-value="editing.repeat_notify_minutes = $event" /></label>
-                <p class="col-span-2 mt-1 text-[10px] leading-4 text-muted-foreground">“过期提醒频率”在到点未完成时按所选间隔重复通知，点击完成后停止；配合“每天”等重复规则可实现固定时间的每日催办。</p>
+                <div class="editor-field col-span-2">
+                  <span>过期提醒频率</span>
+                  <RepeatNotifySelect
+                    class="mt-1.5"
+                    :model-value="editing.repeat_notify_minutes ?? 0"
+                    :count-value="editing.repeat_notify_count ?? 0"
+                    @update:model-value="editing.repeat_notify_minutes = $event"
+                    @update:count-value="editing.repeat_notify_count = $event"
+                  />
+                </div>
+                <p class="col-span-2 mt-1 text-[10px] leading-4 text-muted-foreground">“循环频率”可设置每几天 / 几周 / 几月 / 几年重复一次，并限定总共提醒几次；“过期提醒频率”在到点未完成时按所选间隔重复通知，可限定最多催办几次，点击完成后停止。</p>
                 <p v-if="editing.calendar === 'lunar'" class="col-span-2 -mt-3 text-[10px] leading-4 text-muted-foreground">“按农历循环”按所选日期对应的农历月/日重复，适合农历生日等纪念日期；腊月三十遇小年自动改为除夕当天，闰月日期遇无闰月年份自动用对应平月。</p>
               </div>
               <div>
@@ -243,6 +286,7 @@ import Toast from '../components/Toast.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import LunarDatePicker from '../components/LunarDatePicker.vue'
 import RepeatNotifySelect from '../components/RepeatNotifySelect.vue'
+import RepeatRuleSelect from '../components/RepeatRuleSelect.vue'
 import ReminderTimeline from '../components/ReminderTimeline.vue'
 import {
   completeReminder, createReminder, deleteReminder, getChannelStatuses, getLists, getReminders,
@@ -268,10 +312,12 @@ const toast = reactive<{ message: string; type: 'success' | 'error' }>({ message
 
 const blankInput = (): SaveReminderInput => ({
   title: '', notes: '', list_id: 0, priority: 0, due_at: null,
-  all_day: false, repeat_rule: 'none', calendar: 'solar', repeat_notify_minutes: 0, channels: ['inapp'],
+  all_day: false, repeat_rule: 'none', calendar: 'solar',
+  repeat_interval: 1, repeat_count: 0, repeat_notify_minutes: 0, repeat_notify_count: 0,
+  channels: ['inapp'],
 })
 const quick = reactive<SaveReminderInput>(blankInput())
-const editing = reactive<SaveReminderInput & { id?: number }>(blankInput())
+const editing = reactive<SaveReminderInput & { id?: number; repeat_done?: number }>(blankInput())
 let quickChannelsTouched = false
 
 const view = computed(() => String(route.meta.reminderView || 'today'))
@@ -452,6 +498,9 @@ function editItem(item: ReminderItem) {
     priority: item.priority, due_at: item.due_at, all_day: item.all_day,
     repeat_rule: item.repeat_rule, calendar: item.calendar || 'solar',
     repeat_notify_minutes: item.repeat_notify_minutes || 0,
+    repeat_notify_count: item.repeat_notify_count || 0,
+    repeat_interval: item.repeat_interval || 1,
+    repeat_count: item.repeat_count || 0,
     channels: [...(item.channels || [])], version: item.version,
     lunar_anchor: item.lunar_anchor || '',
     channel_targets: item.channel_targets ? { ...item.channel_targets } : undefined,
@@ -463,7 +512,8 @@ async function saveEditor() {
   if (!editing.id || !editing.title?.trim()) return
   saving.value = true
   try {
-    const { id, ...payload } = editing
+    // repeat_done 是服务端维护的进度字段，只读，提交前剔除。
+    const { id, repeat_done: _done, ...payload } = editing
     await updateReminder(id, payload)
     editorOpen.value = false
     await loadItems()
@@ -541,6 +591,18 @@ function formatDue(value: string | null | undefined) {
 }
 function channelName(ch: ReminderChannel) { return ({ inapp: '站内', email: '邮件', sms: '短信', feishu: '飞书', qq: 'QQ', dingtalk: '钉钉' } as Record<string, string>)[ch] || ch }
 function ruleLabel(rule: string) { return ({ daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' } as Record<string, string>)[rule] || '循环' }
+// 列表徽标要把「每 3 天」「共 5 次」这类扩展设置直接读出来，否则用户看不到
+// 自己设的间隔与次数，只能点进编辑面板核对。
+// 徽标要在一行内放下（手机端列表行不能被它撑成两行），所以去掉多余空格：
+// 「每3天·共5次」比「每 3 天 · 共 5 次」省将近一半宽度。
+function repeatBadge(item: ReminderItem) {
+  const unit = ({ daily: '天', weekly: '周', monthly: '月', yearly: '年' } as Record<string, string>)[item.repeat_rule] || '次'
+  const interval = item.repeat_interval || 1
+  const every = interval > 1 ? `每${interval}${unit}` : ruleLabel(item.repeat_rule)
+  const lunar = item.calendar === 'lunar' ? '农历' : ''
+  const total = item.repeat_count > 0 ? `·共${item.repeat_count}次` : ''
+  return `${lunar}${every}${total}`
+}
 function listColor(color: string) { return ({ blue: '#3182f6', violet: '#8b5cf6', rose: '#f43f5e', amber: '#f59e0b', emerald: '#10b981' } as Record<string, string>)[color] || '#3182f6' }
 function changed() { window.dispatchEvent(new CustomEvent('reminder-data-changed')) }
 function showToast(message: string, type: 'success' | 'error' = 'success') { toast.message = ''; setTimeout(() => Object.assign(toast, { message, type }), 0) }
@@ -597,7 +659,7 @@ function onShortcut(e: KeyboardEvent) {
 .reminder-completed .complete-button { @apply border-emerald-500 bg-emerald-500; }
 .priority-mark { @apply text-[11px] font-black tracking-[-.12em]; }
 .priority-1 { @apply text-blue-500; }.priority-2 { @apply text-amber-500; }.priority-3 { @apply text-rose-500; }
-.tiny-badge { @apply rounded-md bg-violet-500/10 px-1.5 py-0.5 text-[9px] font-extrabold text-violet-500; }
+.tiny-badge { @apply shrink-0 whitespace-nowrap rounded-md bg-violet-500/10 px-1.5 py-0.5 text-[9px] font-extrabold text-violet-500; }
 .row-actions { @apply flex shrink-0 items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100; }
 .row-action { @apply flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-muted hover:text-foreground; }
 .empty-state { @apply mt-4 flex min-h-[230px] flex-col items-center justify-center rounded-[28px] border border-dashed border-border bg-surface/35 px-6 text-center sm:min-h-[280px]; }

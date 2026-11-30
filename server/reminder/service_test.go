@@ -99,10 +99,133 @@ func TestCompleteRecurringReminderAdvancesFromScheduledTime(t *testing.T) {
 func TestYearlyLeapDayUsesEndOfFebruary(t *testing.T) {
 	loc := shanghai()
 	start := time.Date(2024, time.February, 29, 8, 30, 0, 0, loc)
-	got := nextOccurrence(start, "yearly")
+	got := nextOccurrence(start, "yearly", 1)
 	want := time.Date(2025, time.February, 28, 8, 30, 0, 0, loc)
 	if !got.Equal(want) {
 		t.Fatalf("expected %v, got %v", want, got)
+	}
+}
+
+func TestNextOccurrenceHonoursInterval(t *testing.T) {
+	loc := shanghai()
+	cases := []struct {
+		rule     string
+		interval int
+		start    time.Time
+		want     time.Time
+	}{
+		{"daily", 3, time.Date(2026, time.March, 1, 9, 0, 0, 0, loc), time.Date(2026, time.March, 4, 9, 0, 0, 0, loc)},
+		{"weekly", 2, time.Date(2026, time.March, 1, 9, 0, 0, 0, loc), time.Date(2026, time.March, 15, 9, 0, 0, 0, loc)},
+		// 每 2 个月：1 月 31 日直接落到 3 月 31 日，不经过 2 月 28 日而被截断。
+		{"monthly", 2, time.Date(2026, time.January, 31, 9, 0, 0, 0, loc), time.Date(2026, time.March, 31, 9, 0, 0, 0, loc)},
+		{"yearly", 3, time.Date(2026, time.March, 1, 9, 0, 0, 0, loc), time.Date(2029, time.March, 1, 9, 0, 0, 0, loc)},
+	}
+	for _, tc := range cases {
+		if got := nextOccurrence(tc.start, tc.rule, tc.interval); !got.Equal(tc.want) {
+			t.Fatalf("%s ×%d: expected %v, got %v", tc.rule, tc.interval, tc.want, got)
+		}
+	}
+}
+
+func TestRepeatCountStopsTheSeries(t *testing.T) {
+	cleanup := testDB(t)
+	defer cleanup()
+
+	loc := shanghai()
+	due := time.Date(2026, time.March, 1, 9, 0, 0, 0, loc)
+	created, err := createReminder(appDB, 11, SaveReminderInput{
+		Title: "共三次", DueAt: &due, RepeatRule: "daily", RepeatInterval: 2, RepeatCount: 3,
+		Channels: []string{ChannelInApp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.RepeatInterval != 2 || created.RepeatCount != 3 {
+		t.Fatalf("expected interval 2 count 3, got %d/%d", created.RepeatInterval, created.RepeatCount)
+	}
+	first, err := completeReminder(appDB, 11, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFirst := due.AddDate(0, 0, 2)
+	if first.DueAt == nil || !first.DueAt.Equal(wantFirst) || first.RepeatDone != 1 || first.CompletedAt != nil {
+		t.Fatalf("first completion should advance to %v with done=1, got due=%v done=%d completed=%v",
+			wantFirst, first.DueAt, first.RepeatDone, first.CompletedAt)
+	}
+	second, err := completeReminder(appDB, 11, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.RepeatDone != 2 || second.CompletedAt != nil {
+		t.Fatalf("second completion should still advance, got done=%d completed=%v", second.RepeatDone, second.CompletedAt)
+	}
+	// 第 3 次完成后次数用尽：系列结束，不再排下一次。
+	third, err := completeReminder(appDB, 11, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.CompletedAt == nil {
+		t.Fatal("series should be completed after the last occurrence")
+	}
+	if third.RepeatDone != 3 {
+		t.Fatalf("expected done=3, got %d", third.RepeatDone)
+	}
+	var pending int64
+	if err := appDB.Model(&DeliveryJob{}).
+		Where("reminder_id = ? AND status IN ?", created.ID, []string{"pending", "retry"}).
+		Count(&pending).Error; err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("finished series should leave no pending job, got %d", pending)
+	}
+	var histories int64
+	if err := appDB.Model(&Completion{}).Where("reminder_id = ?", created.ID).Count(&histories).Error; err != nil {
+		t.Fatal(err)
+	}
+	if histories != 3 {
+		t.Fatalf("expected 3 completion records, got %d", histories)
+	}
+}
+
+func TestRepeatNotifyCountStopsTheChain(t *testing.T) {
+	cleanup := testDB(t)
+	defer cleanup()
+
+	due := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	created, err := createReminder(appDB, 12, SaveReminderInput{
+		Title: "最多催两次", DueAt: &due, RepeatRule: "none",
+		RepeatNotifyMinutes: 30, RepeatNotifyCount: 2, Channels: []string{ChannelInApp},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		dispatchDueJobs(appDB)
+		if err := appDB.Model(&DeliveryJob{}).
+			Where("reminder_id = ? AND status IN ?", created.ID, []string{"pending", "retry"}).
+			Updates(map[string]interface{}{"run_at": time.Now().UTC().Add(-time.Second)}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var delivered int64
+	if err := appDB.Model(&DeliveryJob{}).
+		Where("reminder_id = ? AND status = ?", created.ID, "succeeded").
+		Count(&delivered).Error; err != nil {
+		t.Fatal(err)
+	}
+	// 到点 1 次 + 最多再催 2 次 = 3 条通知，之后链条自行停止。
+	if delivered != 3 {
+		t.Fatalf("expected 3 deliveries with a 2-notice cap, got %d", delivered)
+	}
+	var pending int64
+	if err := appDB.Model(&DeliveryJob{}).
+		Where("reminder_id = ? AND status IN ?", created.ID, []string{"pending", "retry"}).
+		Count(&pending).Error; err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("chain should have stopped, %d job(s) still pending", pending)
 	}
 }
 
