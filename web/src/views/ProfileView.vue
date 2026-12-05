@@ -58,6 +58,12 @@
         </div>
         <div class="space-y-3 sm:space-y-4">
           <p class="text-[13px] sm:text-sm text-muted-foreground">用于以编程方式访问接口，请妥善保管，泄露后请立即重新生成。</p>
+          <div class="rounded-xl border border-border bg-muted/60 px-3 py-2.5 text-[12px] leading-5 text-muted-foreground sm:px-4">
+            <p class="font-bold text-foreground">怎么用</p>
+            <p class="mt-1">请求头带上 <code class="rounded bg-surface px-1 py-0.5 font-mono text-[11px] text-foreground">X-API-Key: 你的密钥</code>，不用再登录、不用换 token：</p>
+            <code class="mt-1.5 block break-all rounded-lg bg-surface px-2.5 py-2 font-mono text-[11px] text-foreground">curl -H "X-API-Key: 你的密钥" http://你的地址:8906/api/reminder/items?view=today</code>
+            <p class="mt-1.5">密钥等同于账号密码，能读写你名下的全部提醒；点「重新生成」后旧密钥立即失效。完整说明见仓库的 <code class="font-mono text-[11px]">API.md</code>「使用 API Key 调用接口」。</p>
+          </div>
           <div v-if="apiKey" class="flex items-center gap-2">
             <code class="flex-1 px-3 py-2 rounded-xl bg-muted border border-border text-[13px] sm:text-sm text-foreground font-mono break-all">{{ apiKey }}</code>
             <button @click="copyApiKey" class="btn-ghost !px-3 !py-2 shrink-0">复制</button>

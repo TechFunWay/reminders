@@ -1,6 +1,6 @@
 import request from './request'
 
-export type ReminderChannel = 'inapp' | 'email' | 'sms' | 'feishu' | 'qq' | 'dingtalk'
+export type ReminderChannel = 'inapp' | 'email' | 'sms' | 'feishu' | 'qq' | 'dingtalk' | 'wechat'
 
 export interface ReminderList {
   id: number
@@ -21,6 +21,8 @@ export interface ReminderItem {
   priority: number
   due_at: string | null
   all_day: boolean
+  // 没有日期时的每日通知时刻（"HH:MM"），为空表示不做每日通知。
+  daily_notify_time?: string
   repeat_rule: string
   calendar: string
   lunar_anchor?: string
@@ -47,6 +49,7 @@ export interface SaveReminderInput {
   priority?: number
   due_at?: string | null
   all_day?: boolean
+  daily_notify_time?: string
   repeat_rule?: string
   calendar?: string
   lunar_anchor?: string

@@ -9,11 +9,17 @@ const (
 	ChannelFeishu   = "feishu"
 	ChannelQQ       = "qq"
 	ChannelDingTalk = "dingtalk"
+	// ChannelWeChat delivers to a WeChat Work (企业微信) group robot webhook.
+	// It is what most mainland users mean by "微信 webhook": a personal WeChat
+	// account has no official inbound webhook, so a WeChat Work robot (which
+	// pushes into the WeChat client through 企业微信/微信插件) is the only
+	// official, reliable path. See sendWeChat for the payload contract.
+	ChannelWeChat = "wechat"
 )
 
 var supportedChannels = map[string]bool{
 	ChannelInApp: true, ChannelEmail: true, ChannelSMS: true,
-	ChannelFeishu: true, ChannelQQ: true, ChannelDingTalk: true,
+	ChannelFeishu: true, ChannelQQ: true, ChannelDingTalk: true, ChannelWeChat: true,
 }
 
 type List struct {
@@ -30,15 +36,20 @@ type List struct {
 }
 
 type Reminder struct {
-	ID         uint       `gorm:"primarykey" json:"id"`
-	UserID     uint       `gorm:"not null;index:idx_reminders_user_due;index:idx_reminders_user_completed" json:"-"`
-	ListID     uint       `gorm:"not null;index" json:"list_id"`
-	Title      string     `gorm:"size:200;not null" json:"title"`
-	Notes      string     `gorm:"type:text" json:"notes"`
-	Priority   int        `gorm:"not null;default:0" json:"priority"`
-	DueAt      *time.Time `gorm:"index:idx_reminders_user_due" json:"due_at"`
-	AllDay     bool       `gorm:"not null;default:false" json:"all_day"`
-	RepeatRule string     `gorm:"size:16;not null;default:none" json:"repeat_rule"`
+	ID       uint       `gorm:"primarykey" json:"id"`
+	UserID   uint       `gorm:"not null;index:idx_reminders_user_due;index:idx_reminders_user_completed" json:"-"`
+	ListID   uint       `gorm:"not null;index" json:"list_id"`
+	Title    string     `gorm:"size:200;not null" json:"title"`
+	Notes    string     `gorm:"type:text" json:"notes"`
+	Priority int        `gorm:"not null;default:0" json:"priority"`
+	DueAt    *time.Time `gorm:"index:idx_reminders_user_due" json:"due_at"`
+	AllDay   bool       `gorm:"not null;default:false" json:"all_day"`
+	// DailyNotifyTime 是「没有日期的提醒」的每日通知时刻，格式 "HH:MM"
+	// （Asia/Shanghai）。DueAt 为空且它非空时，投递任务按天滚动：每天到这个
+	// 时刻发一次，直到用户完成或清空该时间。DueAt 非空的提醒一律按 DueAt
+	// 驱动，保存时会把它清空，避免两套时间同时生效。
+	DailyNotifyTime string `gorm:"size:5" json:"daily_notify_time,omitempty"`
+	RepeatRule      string `gorm:"size:16;not null;default:none" json:"repeat_rule"`
 	// Calendar selects which calendar the repeat rule follows: "solar"
 	// (Gregorian, default) or "lunar" (Chinese lunar calendar). Only
 	// monthly/yearly observe the lunar calendar; daily and weekly are

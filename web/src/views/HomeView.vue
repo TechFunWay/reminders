@@ -65,6 +65,9 @@
               <LunarDatePicker v-if="quickDateOpen" v-model="quickDatePicked" with-time :anchor-el="quickDateAnchor" @commit="quickDateOpen = false" />
             </div>
             <label class="field-label">清单<select v-model.number="quick.list_id" class="compact-input"><option v-for="list in lists" :key="list.id" :value="list.id">{{ list.name }}</option></select></label>
+            <label class="field-label">每日通知（不设日期时）
+              <input v-model="quick.daily_notify_time" type="time" class="compact-input" :disabled="!!quick.due_at" />
+            </label>
             <div class="field-label">
               循环频率
               <RepeatRuleSelect
@@ -148,7 +151,7 @@
           <div class="mt-1 flex flex-wrap items-center gap-2 text-[11px] font-medium text-muted-foreground sm:mt-2">
             <span class="inline-flex items-center gap-1" :class="{ 'text-rose-500': isOverdue(item) }">
               <svg viewBox="0 0 24 24" class="h-3.5 w-3.5" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="9" stroke-width="1.8"/><path d="M12 7v5l3 2" stroke-width="1.8" stroke-linecap="round"/></svg>
-              {{ item.due_at ? formatDue(item.snoozed_until || item.due_at) : '无日期' }}
+              {{ item.due_at ? formatDue(item.snoozed_until || item.due_at) : item.daily_notify_time ? `每天 ${item.daily_notify_time}` : '无日期' }}
             </span>
             <span class="h-1 w-1 rounded-full bg-border"></span>
             <span>{{ item.list_name }}</span>
@@ -157,6 +160,7 @@
             <!-- 循环与催办徽标放在第二行：挤在标题旁边会把标题压成「每 3 天…」 -->
             <span v-if="item.repeat_rule !== 'none'" class="tiny-badge">{{ repeatBadge(item) }}</span>
             <span v-if="item.repeat_notify_minutes" class="tiny-badge">过期提醒</span>
+            <span v-if="!item.due_at && item.daily_notify_time" class="tiny-badge">每日通知</span>
           </div>
         </button>
         <div class="row-actions">
@@ -206,6 +210,21 @@
                   <LunarDatePicker v-if="editingDateOpen" v-model="editingDatePicked" with-time :anchor-el="editingDateAnchor" @commit="editingDateOpen = false" />
                 </div>
                 <label class="editor-field"><span>清单</span><select v-model.number="editing.list_id"><option v-for="list in lists" :key="list.id" :value="list.id">{{ list.name }}</option></select></label>
+                <!-- 没有日期时的每日定时通知：这是「不设具体日期、每天固定时刻提醒」的入口 -->
+                <div class="editor-field col-span-2">
+                  <span>每日通知（不设日期时）</span>
+                  <div class="mt-1.5 flex flex-wrap items-center gap-2 sm:mt-2">
+                    <input v-model="editing.daily_notify_time" type="time" class="compact-input w-32" :disabled="!!editing.due_at" />
+                    <button v-if="editing.daily_notify_time" type="button" class="text-xs font-bold text-rose-500" @click="editing.daily_notify_time = ''">关闭每日通知</button>
+                  </div>
+                  <p class="mt-1 text-[10px] leading-4 text-muted-foreground">
+                    {{ editing.due_at
+                      ? '已设置具体日期时间，提醒按该时间发送；清空日期后即可改用每日通知。'
+                      : editing.daily_notify_time
+                        ? `每天 ${editing.daily_notify_time} 提醒一次，完成后自动停止。`
+                        : '不填日期时，可以设一个每天固定提醒的时刻，例如每天 09:00 吃维生素。' }}
+                  </p>
+                </div>
                 <label class="editor-field"><span>优先级</span><select v-model.number="editing.priority"><option :value="0">无</option><option :value="1">低</option><option :value="2">中</option><option :value="3">高</option></select></label>
                 <div class="editor-field col-span-2">
                   <span>循环频率</span>
@@ -312,7 +331,7 @@ const toast = reactive<{ message: string; type: 'success' | 'error' }>({ message
 
 const blankInput = (): SaveReminderInput => ({
   title: '', notes: '', list_id: 0, priority: 0, due_at: null,
-  all_day: false, repeat_rule: 'none', calendar: 'solar',
+  all_day: false, daily_notify_time: '', repeat_rule: 'none', calendar: 'solar',
   repeat_interval: 1, repeat_count: 0, repeat_notify_minutes: 0, repeat_notify_count: 0,
   channels: ['inapp'],
 })
@@ -418,7 +437,9 @@ async function submitQuick() {
     // 没设日期的提醒不会出现在按到期时间过滤的「今天 / 计划 / 时间线」视图里：
     // 留在原地重新拉取会让用户以为没保存成功（接口 200、列表却毫无变化），所以
     // 切到「全部」并说明原因；已经在「全部 / 清单」里时行为不变。
-    const undated = !quick.due_at
+    // 设了「每日通知时刻」的无日期提醒每天都会提醒，属于「今天」该做的事，
+    // 不需要像纯待办那样把用户带去「全部」视图。
+    const undated = !quick.due_at && !quick.daily_notify_time
     await createReminder({ ...quick, title: quick.title.trim() })
     quickChannelsTouched = false
     Object.assign(quick, blankInput(), { list_id: selectedListID.value || lists.value.find(x => x.is_default)?.id || lists.value[0]?.id || 0 })
@@ -496,6 +517,7 @@ function editItem(item: ReminderItem) {
   Object.assign(editing, {
     id: item.id, title: item.title, notes: item.notes, list_id: item.list_id,
     priority: item.priority, due_at: item.due_at, all_day: item.all_day,
+    daily_notify_time: item.daily_notify_time || '',
     repeat_rule: item.repeat_rule, calendar: item.calendar || 'solar',
     repeat_notify_minutes: item.repeat_notify_minutes || 0,
     repeat_notify_count: item.repeat_notify_count || 0,
@@ -589,7 +611,7 @@ function formatDue(value: string | null | undefined) {
   const day = sameDay ? '今天' : d.toDateString() === tomorrow.toDateString() ? '明天' : new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(d)
   return `${day} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`
 }
-function channelName(ch: ReminderChannel) { return ({ inapp: '站内', email: '邮件', sms: '短信', feishu: '飞书', qq: 'QQ', dingtalk: '钉钉' } as Record<string, string>)[ch] || ch }
+function channelName(ch: ReminderChannel) { return ({ inapp: '站内', email: '邮件', sms: '短信', feishu: '飞书', qq: 'QQ', dingtalk: '钉钉', wechat: '微信' } as Record<string, string>)[ch] || ch }
 function ruleLabel(rule: string) { return ({ daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' } as Record<string, string>)[rule] || '循环' }
 // 列表徽标要把「每 3 天」「共 5 次」这类扩展设置直接读出来，否则用户看不到
 // 自己设的间隔与次数，只能点进编辑面板核对。

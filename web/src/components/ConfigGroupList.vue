@@ -134,6 +134,12 @@ const groupTitleMap: Record<string, string> = {
   access: '访问控制',
   appearance: '外观',
   system: '系统维护',
+  notification: '通知设置',
+  // 匿名统计等由框架注册的配置组没有中文名时，别把原始 key 直接摆给用户看
+  // （用户看到「stats」完全不知道那是什么），统一落到「其他设置」。
+  stats: '使用统计',
+  security: '安全设置',
+  storage: '存储设置',
 }
 
 const selectOptionLabelMap: Record<string, Record<string, string>> = {
@@ -145,7 +151,8 @@ const selectOptionLabelMap: Record<string, Record<string, string>> = {
 }
 
 function groupTitle(key: string): string {
-  return groupTitleMap[key] || key
+  // 没登记过的分组回落到「其他设置」：显示原始英文 key 对用户毫无意义。
+  return groupTitleMap[key] || '其他设置'
 }
 
 function optionLabel(itemKey: string, opt: string): string {

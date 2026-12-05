@@ -6,7 +6,6 @@ import {
   SUPPORT_KEYS,
   markAutoPromptVersion as persistMarkAutoPromptVersion,
   markBannerDismissed as persistMarkBannerDismissed,
-  markSupported as persistMarkSupported,
   migrateSupportStorage,
   shouldAutoPrompt,
   shouldShowBanner,
@@ -43,6 +42,11 @@ export const useSupportStore = defineStore('support', () => {
   function markSupportedIntent() {
     supportedForever.value = true
     try { localStorage.setItem(SUPPORT_KEYS.supportedForever, '1') } catch { /* 隐私模式下不可用，忽略 */ }
+    supportedVersion.value = appVersion.value || 'unknown'
+    try { localStorage.setItem(SUPPORT_KEYS.supportedVersion, supportedVersion.value) } catch { /* 隐私模式下不可用，忽略 */ }
+    refreshSupported()
+    bannerVisible.value = false
+    errorText.value = ''
   }
 
   function markAutoPromptVersion() {
@@ -129,10 +133,6 @@ export const useSupportStore = defineStore('support', () => {
     }
     sending.value = false
     if (ok) {
-      supportedVersion.value = appVersion.value || 'supported'
-      persistMarkSupported(localStorage, supportedVersion.value)
-      markSupportedIntent()
-      refreshSupported()
       show.value = false
       bannerVisible.value = false
     } else {

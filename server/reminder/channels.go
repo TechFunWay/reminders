@@ -367,6 +367,7 @@ func channelStatuses(db *gorm.DB, userID uint) []ChannelStatus {
 		{Channel: ChannelFeishu, Label: "飞书机器人", Configured: feishuConfigured(db), Description: "由企业自建应用机器人单聊提醒"},
 		{Channel: ChannelQQ, Label: "QQ 机器人", Configured: qqConfigured(db), Description: "通过 QQ 机器人主动单聊提醒"},
 		{Channel: ChannelDingTalk, Label: "钉钉群机器人", Configured: true, Description: "个人群自定义机器人，无需创建钉钉应用"},
+		{Channel: ChannelWeChat, Label: "微信通知（企业微信机器人）", Configured: true, Description: "群机器人 Webhook，消息可同步到微信"},
 	}
 	for i := range defs {
 		if defs[i].Channel == ChannelQQ {
@@ -427,6 +428,8 @@ func normalizeTarget(channel, raw string) (string, error) {
 		}
 	case ChannelDingTalk:
 		return normalizeDingTalkWebhook(target)
+	case ChannelWeChat:
+		return normalizeWeChatWebhook(target)
 	default:
 		return "", errors.New("不支持的通知渠道")
 	}
@@ -452,6 +455,8 @@ func maskTarget(channel, target string) string {
 		}
 	case ChannelDingTalk:
 		return "钉钉机器人 Webhook（已加密）"
+	case ChannelWeChat:
+		return "企业微信群机器人 Webhook（已加密）"
 	default:
 		if len(target) > 10 {
 			return target[:5] + "…" + target[len(target)-4:]
@@ -478,6 +483,33 @@ func normalizeDingTalkWebhook(raw string) (string, error) {
 	endpoint.Scheme = "https"
 	endpoint.Host = "oapi.dingtalk.com"
 	endpoint.RawQuery = url.Values{"access_token": []string{tokens[0]}}.Encode()
+	return endpoint.String(), nil
+}
+
+// normalizeWeChatWebhook only accepts the official WeChat Work (企业微信) group
+// robot endpoint. Like the DingTalk channel, a user-supplied webhook is an
+// outbound-request capability, so an arbitrary URL would turn a personal
+// binding into an SSRF sink; the host and path are pinned and the key is
+// rebuilt from the single "key" query parameter.
+//
+// 为什么不直接支持个人微信：个人微信没有官方入站 webhook。企业微信群里添加
+// "群机器人" 后，把机器人推到微信（企业微信的「微信插件」），手机微信即可收到
+// 推送——这是大陆用户说「微信 webhook」时唯一官方且可靠的路径。
+func normalizeWeChatWebhook(raw string) (string, error) {
+	endpoint, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(endpoint.Scheme, "https") ||
+		!strings.EqualFold(endpoint.Hostname(), "qyapi.weixin.qq.com") || endpoint.Port() != "" ||
+		endpoint.User != nil || endpoint.Path != "/cgi-bin/webhook/send" || endpoint.Fragment != "" {
+		return "", errors.New("请输入有效的企业微信群机器人 Webhook 地址（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…）")
+	}
+	query := endpoint.Query()
+	keys, ok := query["key"]
+	if !ok || len(query) != 1 || len(keys) != 1 || strings.TrimSpace(keys[0]) == "" || len(keys[0]) > 200 {
+		return "", errors.New("请粘贴仅含 key 的企业微信群机器人 Webhook 地址")
+	}
+	endpoint.Scheme = "https"
+	endpoint.Host = "qyapi.weixin.qq.com"
+	endpoint.RawQuery = url.Values{"key": []string{keys[0]}}.Encode()
 	return endpoint.String(), nil
 }
 
@@ -592,6 +624,8 @@ func sendChannel(ctx context.Context, db *gorm.DB, channel string, userID uint, 
 		return sendQQ(ctx, db, target, item, idempotencyKey)
 	case ChannelDingTalk:
 		return sendDingTalk(ctx, db, target, item)
+	case ChannelWeChat:
+		return sendWeChat(ctx, db, target, item)
 	default:
 		return sendResult{}, &deliveryError{Code: "CHANNEL_UNSUPPORTED", Message: "不支持的通知渠道", Permanent: true}
 	}
@@ -599,9 +633,13 @@ func sendChannel(ctx context.Context, db *gorm.DB, channel string, userID uint, 
 
 func notificationBody(item Reminder) string {
 	body := ""
-	if item.DueAt != nil {
+	switch {
+	case item.DueAt != nil:
 		body = "计划时间：" + item.DueAt.In(shanghai()).Format("01月02日 15:04")
-	} else {
+	case item.DailyNotifyTime != "":
+		// 无日期的每日提醒要说清是「每天几点」，否则用户收到通知还得回列表确认。
+		body = "每日通知 · 每天 " + item.DailyNotifyTime
+	default:
 		body = "你有一条新的提醒"
 	}
 	// 限次循环带上进度，通知里就能看出这是第几次、还剩几次。
@@ -802,6 +840,36 @@ func sendDingTalk(ctx context.Context, db *gorm.DB, webhook string, item Reminde
 	return sendResult{}, nil
 }
 
+// sendWeChat delivers to a WeChat Work (企业微信) group robot. The robot's
+// text message is plain text and is the most compatible msgtype across the
+// WeChat Work client and the WeChat plugin, so no markdown is used. Errors are
+// reported with the robot's own errcode so the user can fix the usual causes:
+// the robot was removed from the group, or the key was rotated.
+func sendWeChat(ctx context.Context, db *gorm.DB, webhook string, item Reminder) (sendResult, error) {
+	var result struct {
+		ErrCode *int   `json:"errcode"`
+		ErrMsg  string `json:"errmsg"`
+	}
+	if err := postJSON(ctx, webhook, "", map[string]interface{}{
+		"msgtype": "text",
+		"text":    map[string]string{"content": weChatNotificationText(db, item)},
+	}, &result); err != nil {
+		return sendResult{}, doNotRetryExternalSend(err)
+	}
+	if result.ErrCode == nil || *result.ErrCode != 0 {
+		code := "未知"
+		if result.ErrCode != nil {
+			code = strconv.Itoa(*result.ErrCode)
+		}
+		return sendResult{}, &deliveryError{
+			Code:      "WECHAT_SEND_FAILED",
+			Message:   "企业微信群机器人拒绝了消息，请确认机器人仍在群内、Webhook 的 key 未被重置（错误码：" + code + "）",
+			Permanent: true,
+		}
+	}
+	return sendResult{}, nil
+}
+
 func sendFeishu(ctx context.Context, db *gorm.DB, openID string, item Reminder, idempotencyKey string) (sendResult, error) {
 	base, token, err := feishuTenantAccessToken(ctx, db)
 	if err != nil {
@@ -984,6 +1052,17 @@ func robotNotificationText(db *gorm.DB, item Reminder) string {
 // deliberately includes “提醒”, allowing a user to set that exact keyword
 // without managing a signing secret.
 func dingTalkNotificationText(db *gorm.DB, item Reminder) string {
+	text := "【" + notificationBrand(db) + "】\n⏰ 提醒：" + item.Title + "\n" + notificationBody(item)
+	if item.Notes != "" {
+		text += "\n" + item.Notes
+	}
+	return text
+}
+
+// weChatNotificationText is the plain-text body of one WeChat Work robot
+// message. The brand prefix keeps messages recognisable inside a shared group;
+// no markdown is used because the WeChat plugin renders it as literal text.
+func weChatNotificationText(db *gorm.DB, item Reminder) string {
 	text := "【" + notificationBrand(db) + "】\n⏰ 提醒：" + item.Title + "\n" + notificationBody(item)
 	if item.Notes != "" {
 		text += "\n" + item.Notes

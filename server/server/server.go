@@ -166,6 +166,20 @@ func Start() {
 	logger.Info("========================================")
 	logger.Info("  %s %s", version.AppName, version.Version)
 	logger.Info("========================================")
+	// 启动信息必须**看得见**：用户双击 / 直接运行二进制时，如果窗口里一个字都没有，
+	// 会以为程序没启动、反复双击（2026-12-02 Windows 用户实测反馈）。
+	// 这里在「没开 -log-console」时，把这段关键信息额外打到终端；Docker 与飞牛
+	// 也照样有输出，不影响文件日志。
+	if !cfg.LogConsole {
+		fmt.Printf("========================================\n")
+		fmt.Printf("  %s %s\n", version.AppName, version.Version)
+		fmt.Printf("========================================\n")
+		fmt.Printf("  Data Dir:    %s\n", cfg.DataDir)
+		fmt.Printf("  Web Dir:     %s\n", cfg.WebDir)
+		fmt.Printf("  访问地址:    http://localhost:%d\n", cfg.Port)
+		fmt.Printf("========================================\n")
+		fmt.Printf("服务已启动，请用浏览器打开上面的地址。关闭本窗口即停止服务。\n")
+	}
 	logger.Info("  Data Dir:    %s", cfg.DataDir)
 	logger.Info("  Database:    %s", cfg.DBPath)
 	logger.Info("  Web Dir:     %s", cfg.WebDir)
@@ -451,7 +465,7 @@ func NewRouter(cfg config.Config, db *gorm.DB, jwtSecret string) *gin.Engine {
 	authGroup.POST("/upload", upload.HandleUpload(cfg.UploadDir))
 	appGroup.GET("/uploads/*filepath", upload.ServeUpload(cfg.UploadDir))
 
-	user.RegisterRoutes(publicGroup, optionalAuthGroup, authGroup, adminGroup, db, cfg.FnOSApp, strconv.Itoa(cfg.Port))
+	user.RegisterRoutes(publicGroup, optionalAuthGroup, authGroup, adminGroup, db, cfg.FnOSApp, strconv.Itoa(cfg.Port), cfg.GatewayPrefix)
 
 	// 赞赏支持计数：需要登录（前端入口仅对管理员显示），
 	// 复用匿名统计通道发送一次 donate_support 事件。

@@ -1,9 +1,9 @@
 #!/bin/bash
 # 全平台编译打包——产物格式对齐 brick-game 项目 release/<VERSION>/ 发行目录规范：
-#   techfunway-reminders-<VERSION>-{linux,darwin}-{amd64,arm64}.tar.gz
+#   techfunway-reminders-<VERSION>-{linux,macos}-{amd64,arm64}.tar.gz
 #   techfunway-reminders-<VERSION>-windows-amd64.zip
 #   docker-compose.yml（镜像 tag 钉死为当前版本）/ docker-compose.latest.yml
-#   CHANGELOG.md / screenshots/ + screenshots-<VERSION>.zip
+#   CHANGELOG.md / screenshots/（截图只留本机，不打包不上传）
 # 发行包必备文件清单见 AGENTS.md「打包与发行」一节，两个打包脚本共同保证。
 #
 # 压缩包内为 <包名>/ 目录：reminder 二进制 + static/dist 前端资源
@@ -49,23 +49,43 @@ PLATFORMS=(
 
 for PLATFORM in "${PLATFORMS[@]}"; do
   IFS="/" read -r GOOS GOARCH <<< "$PLATFORM"
-  OUTPUT_NAME="${PACKAGE_PREFIX}-${VERSION}-${GOOS}-${GOARCH}"
+  # 产物文件名里的系统名：Go 的 GOOS 叫 darwin，但用户只认 macos，
+  # 产物一律写成 macos（2026-12-02 用户定调，全部应用统一）。
+  LABEL="${GOOS/darwin/macos}"
+  OUTPUT_NAME="${PACKAGE_PREFIX}-${VERSION}-${LABEL}-${GOARCH}"
 
   echo "Building ${OUTPUT_NAME}..."
 
   if [ "$GOOS" = "linux" ]; then
-    # Linux 目标用 golang:alpine 容器编译（musl + 静态链接），容器缓存复用
-    docker run --rm \
-      -v "${ROOT_DIR}/server:/src" \
-      -v "go-build-cache:/root/.cache/go-build" \
-      -v "go-mod-cache:/go/pkg/mod" \
-      -w /src \
-      --platform "linux/${GOARCH}" \
-      -e "LDFLAGS=${LDFLAGS}" \
-      -e "GOARCH=${GOARCH}" \
-      golang:1.26-alpine \
-      sh -c 'for i in 1 2 3; do apk add --no-cache gcc musl-dev && break; echo "apk retry $i"; sleep 5; done && CGO_ENABLED=1 go build -ldflags "$LDFLAGS -extldflags -static" -o reminder-linux-${GOARCH} .'
-    mv "server/reminder-linux-${GOARCH}" "server/${OUTPUT_NAME}"
+    # Linux 目标要 CGO（mattn/go-sqlite3），需要 linux 的 C 工具链。两条路径：
+    #   1) 本机装了 zig —— 直接用 `zig cc -target <arch>-linux-musl` 交叉编译。
+    #      这是首选：Apple Silicon 上走 docker 的 linux/amd64 是 QEMU 模拟，
+    #      Go 编译器在里面会 SIGSEGV（2026-12-05 实测 `fatal error: fault`），
+    #      而且 arm64 主机跑 amd64 容器还慢一个数量级。
+    #   2) 没装 zig 才退回 golang:alpine 容器（x86 主机上仍然好用）。
+    ZIG_TARGET="x86_64-linux-musl"
+    [ "$GOARCH" = "arm64" ] && ZIG_TARGET="aarch64-linux-musl"
+    if command -v zig >/dev/null 2>&1; then
+      (cd server && \
+        CGO_ENABLED=1 \
+        CC="zig cc -target ${ZIG_TARGET}" \
+        ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
+        ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
+        GOOS=linux GOARCH=$GOARCH \
+        go build -ldflags "${LDFLAGS} -extldflags -static" -o "${OUTPUT_NAME}" .)
+    else
+      docker run --rm \
+        -v "${ROOT_DIR}/server:/src" \
+        -v "go-build-cache:/root/.cache/go-build" \
+        -v "go-mod-cache:/go/pkg/mod" \
+        -w /src \
+        --platform "linux/${GOARCH}" \
+        -e "LDFLAGS=${LDFLAGS}" \
+        -e "GOARCH=${GOARCH}" \
+        golang:1.26-alpine \
+        sh -c 'for i in 1 2 3; do apk add --no-cache gcc musl-dev && break; echo "apk retry $i"; sleep 5; done && CGO_ENABLED=1 go build -ldflags "$LDFLAGS -extldflags -static" -o reminder-linux-${GOARCH} .'
+      mv "server/reminder-linux-${GOARCH}" "server/${OUTPUT_NAME}"
+    fi
   elif [ "$GOOS" = "windows" ]; then
     (cd server && \
       CGO_ENABLED=1 \
@@ -111,11 +131,16 @@ for PLATFORM in "${PLATFORMS[@]}"; do
 done
 
 # 截图与更新日志随发行目录分发，版本目录自包含
-if [ -d images/screenshots ]; then
+# 商店图与界面截图只保留本机（2026-12-05 用户定调）：目录形式放好即可，
+# 不打包成 zip、不上传发行版、不提交到任何仓库。
+# README 引用的截图统一放 docs/screenshots/ 并入库（2026-12-05 用户定调）；
+# 旧目录 images/screenshots/ 仅作回退。
+SCREENSHOT_SRC="docs/screenshots"
+[ -d "$SCREENSHOT_SRC" ] || SCREENSHOT_SRC="images/screenshots"
+if [ -d "$SCREENSHOT_SRC" ]; then
   mkdir -p "${BUILD_DIR}/screenshots"
-  cp images/screenshots/* "${BUILD_DIR}/screenshots/"
-  (cd "${BUILD_DIR}" && zip -qr "screenshots-${VERSION}.zip" screenshots)
-  echo "Copied screenshots and screenshots-${VERSION}.zip"
+  cp "$SCREENSHOT_SRC"/* "${BUILD_DIR}/screenshots/"
+  echo "Copied screenshots from ${SCREENSHOT_SRC} (本机留存，不打包不上传)"
 fi
 [ -f CHANGELOG.md ] && cp CHANGELOG.md "${BUILD_DIR}/CHANGELOG.md"
 
@@ -124,5 +149,11 @@ fi
 sed "s|techfunways/reminders:latest|techfunways/reminders:${VERSION}|" deploy/docker-compose.yml > "${BUILD_DIR}/docker-compose.yml"
 cp deploy/docker-compose.latest.yml "${BUILD_DIR}/docker-compose.latest.yml"
 echo "Copied docker-compose.yml and docker-compose.latest.yml"
+
+# 目录说明：告诉用户每个文件是什么、哪个能装飞牛（2026-12-02 实测有用户
+# 把 docker-multiarch.oci.tar 当飞牛安装包导入，报「格式错误」）。
+if [ -f "${ROOT_DIR}/scripts/RELEASE-README.txt" ]; then
+  cp "${ROOT_DIR}/scripts/RELEASE-README.txt" "${BUILD_DIR}/"
+fi
 
 echo "All builds completed in ${BUILD_DIR}/"

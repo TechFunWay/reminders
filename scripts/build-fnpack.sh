@@ -1,4 +1,19 @@
 #!/bin/bash
+# ---- 飞牛打包签名（统一口径，源自父仓库 fnos-signing/README.md）----
+# 有开发者证书 -> 签名打包；无证书 -> --nosign 打调试包(不能上架)；旧版 fnpack 无 cert 子命令 -> 原样构建。
+fnpack_build() {
+  if ! fnpack cert --help >/dev/null 2>&1; then
+    fnpack build
+    return
+  fi
+  if fnpack cert status 2>&1 | grep -qi 'not configured'; then
+    echo "⚠️  本机未导入飞牛开发者证书，改用 --nosign 打调试包（此包不能提交上架）" >&2
+    fnpack build --nosign
+  else
+    fnpack build
+  fi
+}
+
 set -e
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -71,17 +86,34 @@ for ARCH in "amd64" "arm64"; do
   if [ "$ARCH" = "amd64" ]; then FILE_ARCH="x86"; fi
   echo "Building fnOS package for ${ARCH}..."
 
-  echo "  Compiling Go binary via Docker (CGO_ENABLED=1, linux/${ARCH})..."
-  docker run --rm \
-    -v "${ROOT_DIR}/server:/src" \
-    -v "go-build-cache:/root/.cache/go-build" \
-    -v "go-mod-cache:/go/pkg/mod" \
-    -w /src \
-    --platform "linux/${ARCH}" \
-    -e "LDFLAGS=${LDFLAGS}" \
-    -e "ARCH=${ARCH}" \
-    golang:1.26-alpine \
-    sh -c 'for i in 1 2 3; do apk add --no-cache gcc musl-dev && break; echo "apk retry $i"; sleep 5; done && CGO_ENABLED=1 go build -ldflags "$LDFLAGS -extldflags -static" -o "reminder-linux-${ARCH}" .'
+  # CGO（mattn/go-sqlite3）需要目标平台的 C 工具链。与 build-all.sh 保持同一套
+  # 策略：本机有 zig 就 `zig cc -target <arch>-linux-musl` 直接交叉编译，
+  # 没有才退回 golang:alpine 容器。Apple Silicon 上 docker 的 linux/amd64 是
+  # QEMU 模拟，Go 编译器会在里面 SIGSEGV，必须走 zig。
+  ZIG_TARGET="x86_64-linux-musl"
+  [ "$ARCH" = "arm64" ] && ZIG_TARGET="aarch64-linux-musl"
+  if command -v zig >/dev/null 2>&1; then
+    echo "  Compiling Go binary via zig (CGO_ENABLED=1, linux/${ARCH})..."
+    (cd server && \
+      CGO_ENABLED=1 \
+      CC="zig cc -target ${ZIG_TARGET}" \
+      ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
+      ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
+      GOOS=linux GOARCH=${ARCH} \
+      go build -ldflags "${LDFLAGS} -extldflags -static" -o "reminder-linux-${ARCH}" .)
+  else
+    echo "  Compiling Go binary via Docker (CGO_ENABLED=1, linux/${ARCH})..."
+    docker run --rm \
+      -v "${ROOT_DIR}/server:/src" \
+      -v "go-build-cache:/root/.cache/go-build" \
+      -v "go-mod-cache:/go/pkg/mod" \
+      -w /src \
+      --platform "linux/${ARCH}" \
+      -e "LDFLAGS=${LDFLAGS}" \
+      -e "ARCH=${ARCH}" \
+      golang:1.26-alpine \
+      sh -c 'for i in 1 2 3; do apk add --no-cache gcc musl-dev && break; echo "apk retry $i"; sleep 5; done && CGO_ENABLED=1 go build -ldflags "$LDFLAGS -extldflags -static" -o "reminder-linux-${ARCH}" .'
+  fi
 
   # Prepare build directory
   BUILD_PACK="${BUILD_DIR}/${APP_NAME}_${ARCH}"
@@ -143,10 +175,13 @@ mv fnpack/manifest.bak fnpack/manifest
 
 # 截图、更新日志与部署 compose 随发行目录分发（与 build-all.sh 保持一致，
 # 独立执行 fnpack 打包时也补齐发行目录必备文件，清单见 AGENTS.md「打包与发行」）
-if [ -d images/screenshots ]; then
+# README 引用的截图统一放 docs/screenshots/ 并入库；商店图与截图只留本机，
+# 不打包 zip、不上传发行版。
+SCREENSHOT_SRC="docs/screenshots"
+[ -d "$SCREENSHOT_SRC" ] || SCREENSHOT_SRC="images/screenshots"
+if [ -d "$SCREENSHOT_SRC" ]; then
   mkdir -p "${BUILD_DIR}/screenshots"
-  cp images/screenshots/* "${BUILD_DIR}/screenshots/"
-  (cd "${BUILD_DIR}" && zip -qr "screenshots-${VERSION}.zip" screenshots)
+  cp "$SCREENSHOT_SRC"/* "${BUILD_DIR}/screenshots/"
 fi
 [ -f CHANGELOG.md ] && cp CHANGELOG.md "${BUILD_DIR}/CHANGELOG.md"
 sed "s|techfunways/reminders:latest|techfunways/reminders:${VERSION}|" deploy/docker-compose.yml > "${BUILD_DIR}/docker-compose.yml"

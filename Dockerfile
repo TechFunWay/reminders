@@ -13,6 +13,10 @@ FROM golang:1.26-alpine AS backend-builder
 ARG VERSION
 ARG BUILD_TIME
 ARG GIT_COMMIT
+# 模块代理：国内直连 proxy.golang.org 会超时（构建机与 CI 都遇到过），
+# 默认走国内镜像；需要时用 --build-arg GOPROXY=... 覆盖。
+ARG GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=${GOPROXY}
 WORKDIR /app/server
 RUN apk add --no-cache gcc musl-dev
 COPY server/go.mod server/go.sum ./

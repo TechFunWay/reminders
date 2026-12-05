@@ -515,8 +515,8 @@ func handleSummary(db *gorm.DB) gin.HandlerFunc {
 		}
 		if err := db.Model(&Reminder{}).
 			Select(`
-				COALESCE(SUM(CASE WHEN completed_at IS NULL AND due_at IS NOT NULL AND due_at < ? THEN 1 ELSE 0 END), 0) AS today,
-				COALESCE(SUM(CASE WHEN completed_at IS NULL AND due_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS planned,
+				COALESCE(SUM(CASE WHEN completed_at IS NULL AND ((due_at IS NOT NULL AND due_at < ?) OR daily_notify_time <> '') THEN 1 ELSE 0 END), 0) AS today,
+				COALESCE(SUM(CASE WHEN completed_at IS NULL AND (due_at IS NOT NULL OR daily_notify_time <> '') THEN 1 ELSE 0 END), 0) AS planned,
 				COALESCE(SUM(CASE WHEN completed_at IS NULL THEN 1 ELSE 0 END), 0) AS open_total,
 				COALESCE(SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS completed,
 				COALESCE(SUM(CASE WHEN completed_at IS NULL AND due_at IS NOT NULL AND due_at < ? THEN 1 ELSE 0 END), 0) AS overdue`, endToday, now).

@@ -181,6 +181,24 @@
           </form>
         </div>
 
+        <div v-else-if="channel.channel === 'wechat'" class="mt-4 sm:mt-5 rounded-2xl border border-emerald-500/15 bg-emerald-500/[.05] p-4">
+          <p class="text-sm font-extrabold">绑定微信通知（企业微信群机器人）</p>
+          <p class="mt-2 rounded-xl bg-amber-500/[.08] px-3 py-2 text-xs font-semibold leading-5 text-amber-700 dark:text-amber-200">个人微信没有官方推送接口，微信提醒统一走企业微信群机器人：消息推送到企业微信群，再用「微信插件」同步到微信。</p>
+          <ol class="mt-2 list-decimal space-y-1 pl-4 text-xs leading-5 text-muted-foreground">
+            <li>电脑打开 <strong class="text-foreground">企业微信</strong>，新建一个只放自己的群（不要拉其他人，提醒会发给群内全部成员）。</li>
+            <li>群设置 → 群机器人 → 添加机器人 → 新创建一个，复制它的 Webhook 地址。</li>
+            <li>想让提醒落到手机微信：在企业微信「我 → 设置 → 消息通知 → 微信插件」里开启，或用微信扫码关注「企业微信」插件。</li>
+            <li>把 Webhook 粘贴到下面并发送测试；地址仅加密保存，不会显示在页面或日志中。</li>
+          </ol>
+          <p class="mt-3 text-[11px] leading-5 text-emerald-700 dark:text-emerald-200">群机器人每分钟最多发送 20 条消息，个人日常提醒完全够用。</p>
+          <form class="mt-4" @submit.prevent="bind(channel)">
+            <label class="text-[11px] font-bold text-muted-foreground">企业微信群机器人 Webhook 地址</label>
+            <div class="mt-2 flex gap-2">
+              <input v-model.trim="targets[channel.channel]" class="bind-input" type="url" placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..." autocomplete="off" />
+              <button class="bind-button" :disabled="busy === channel.channel || !targets[channel.channel]?.trim()">{{ busy === channel.channel ? '绑定中' : '绑定' }}</button>
+            </div>
+          </form>
+        </div>
         <form v-else class="mt-4 sm:mt-5" @submit.prevent="bind(channel)">
           <label class="text-[11px] font-bold text-muted-foreground">{{ inputLabel(channel.channel) }}</label>
           <div class="mt-2 flex gap-2">
@@ -384,8 +402,8 @@ function statusClass(channel: ChannelStatus) {
   if (!channel.configured) return 'warning'
   return 'muted'
 }
-function inputLabel(channel: ReminderChannel) { return ({ email: '接收邮箱（提醒送达）', sms: '中国大陆手机号', feishu: '接收提醒的飞书账号', qq: 'QQ 用户 OpenID', dingtalk: '钉钉机器人 Webhook 地址' } as Record<string, string>)[channel] || '接收目标' }
-function placeholder(channel: ReminderChannel) { return ({ email: '请输入提醒接收邮箱', sms: '13800138000', feishu: '接收提醒的工作邮箱或手机号', qq: '机器人单聊事件中的 user_openid', dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=...' } as Record<string, string>)[channel] || '' }
+function inputLabel(channel: ReminderChannel) { return ({ email: '接收邮箱（提醒送达）', sms: '中国大陆手机号', feishu: '接收提醒的飞书账号', qq: 'QQ 用户 OpenID', dingtalk: '钉钉机器人 Webhook 地址', wechat: '企业微信群机器人 Webhook 地址' } as Record<string, string>)[channel] || '接收目标' }
+function placeholder(channel: ReminderChannel) { return ({ email: '请输入提醒接收邮箱', sms: '13800138000', feishu: '接收提醒的工作邮箱或手机号', qq: '机器人单聊事件中的 user_openid', dingtalk: 'https://oapi.dingtalk.com/robot/send?access_token=...', wechat: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...' } as Record<string, string>)[channel] || '' }
 function icon(channel: ReminderChannel) {
   const icons: Record<string, string> = {
     inapp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9ZM10 21h4" stroke-width="1.8" stroke-linecap="round"/></svg>',
@@ -394,6 +412,7 @@ function icon(channel: ReminderChannel) {
 	    feishu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M7 5.5 12 3l5 2.5v5L12 13 7 10.5v-5ZM7 13.5l5 2.5 5-2.5v5L12 21l-5-2.5v-5Z" stroke-width="1.7" stroke-linejoin="round"/></svg>',
 	    qq: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M8 9c0-4 1.8-6 4-6s4 2 4 6c0 1.5.5 3 1.5 4.5.8 1.2 1.2 2.4.5 3.5-.4.6-1 .8-1.8.7-.7 2-2.2 3.3-4.2 3.3s-3.5-1.3-4.2-3.3c-.8.1-1.4-.1-1.8-.7-.7-1.1-.3-2.3.5-3.5C7.5 12 8 10.5 8 9Z" stroke-width="1.7"/></svg>',
 	    dingtalk: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 5h14v10H9l-4 4V5Z" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9h8M8 12h5" stroke-width="1.8" stroke-linecap="round"/></svg>',
+	    wechat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9.5 5C5.9 5 3 7.4 3 10.3c0 1.7.9 3.2 2.4 4.2l-.6 1.9 2.2-1.1c.7.2 1.5.3 2.3.3" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M15 9.5c-3.1 0-5.5 2-5.5 4.5s2.4 4.5 5.5 4.5c.7 0 1.4-.1 2-.3l2 1-.5-1.7c1.3-.8 2-2.1 2-3.5 0-2.5-2.4-4.5-5.5-4.5Z" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   }
   return icons[channel] || icons.inapp
 }
@@ -406,7 +425,7 @@ onBeforeUnmount(() => { if (qqRefreshTimer) window.clearInterval(qqRefreshTimer)
 .channel-card { @apply rounded-[24px] border border-border/70 bg-surface/85 p-4 shadow-[0_16px_44px_-34px_rgba(15,23,42,.55)] backdrop-blur-xl transition hover:-translate-y-0.5 hover:border-brand-500/15 sm:p-5; }
 .channel-icon { @apply flex h-10 w-10 shrink-0 items-center justify-center rounded-xl sm:h-12 sm:w-12 sm:rounded-2xl; }
 .channel-icon :deep(svg) { @apply h-5 w-5 sm:h-6 sm:w-6; }
-.channel-icon.inapp { @apply bg-blue-500/10 text-blue-500; }.channel-icon.email { @apply bg-violet-500/10 text-violet-500; }.channel-icon.sms { @apply bg-amber-500/10 text-amber-500; }.channel-icon.feishu { @apply bg-cyan-500/10 text-cyan-500; }.channel-icon.qq { @apply bg-rose-500/10 text-rose-500; }.channel-icon.dingtalk { @apply bg-sky-500/10 text-sky-500; }
+.channel-icon.inapp { @apply bg-blue-500/10 text-blue-500; }.channel-icon.email { @apply bg-violet-500/10 text-violet-500; }.channel-icon.sms { @apply bg-amber-500/10 text-amber-500; }.channel-icon.feishu { @apply bg-cyan-500/10 text-cyan-500; }.channel-icon.qq { @apply bg-rose-500/10 text-rose-500; }.channel-icon.dingtalk { @apply bg-sky-500/10 text-sky-500; }.channel-icon.wechat { @apply bg-emerald-500/10 text-emerald-500; }
 .status-pill { @apply rounded-full px-2 py-0.5 text-[9px] font-extrabold; }.status-pill.success { @apply bg-emerald-500/10 text-emerald-500; }.status-pill.warning { @apply bg-amber-500/10 text-amber-500; }.status-pill.muted { @apply bg-muted text-muted-foreground; }
 .toggle { @apply relative h-7 w-12 shrink-0 rounded-full bg-muted transition; }.toggle span { @apply absolute left-1 top-1 h-5 w-5 rounded-full bg-white shadow transition; }.toggle.on { @apply bg-emerald-500; }.toggle.on span { transform: translateX(20px); }
 .bind-input { @apply h-10 min-w-0 flex-1 rounded-xl border border-border bg-surface px-3.5 text-sm outline-none focus:border-brand-500/40 focus:ring-4 focus:ring-brand-500/10 sm:h-11 sm:rounded-2xl; }

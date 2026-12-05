@@ -1,8 +1,8 @@
 {
   "appname": "techfunway-reminders",
   "display_name": "提醒事项",
-  "version": "0.5.0",
-  "desc": "简洁可靠的多渠道提醒应用",
+  "version": "0.6.0",
+  "desc": "简洁可靠的多渠道提醒应用，支持站内、邮件、短信、飞书、QQ、钉钉与微信通知",
   "author": "TechFunWay",
   "website": "https://techfunway.wycto.cn",
   "port": 8906,

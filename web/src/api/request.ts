@@ -45,8 +45,23 @@ function skipsAuthRedirect(config: any): boolean {
   return !!(headers['X-Skip-Auth-Redirect'] || headers['x-skip-auth-redirect'])
 }
 
+// 响应不是 JSON 时（飞牛网关接入层会用 200 + 纯文本 "invalid token" 拒掉请求，
+// 反向代理也会用 200 + HTML 错误页顶替接口），axios 不报错、业务层只会看到
+// undefined，界面就退化成一句「加载配置失败」——用户既不知道原因也无从处理。
+// 这里统一换成带原因的业务错误，让上层把真实情况显示出来。
 request.interceptors.response.use(
   (response) => {
+    const data = response.data
+    // 只有字符串才可能是「网关纯文本 / 代理 HTML」这类非 JSON 响应；
+    // 对象、数组、Blob 都是正常业务数据。
+    const unexpected = typeof data === "string"
+    if (unexpected) {
+      const text = String(data ?? "").trim().slice(0, 200)
+      if (text.startsWith("invalid token")) {
+        return Promise.reject(new Error("飞牛网关拒绝了这次请求（invalid token）：请从飞牛桌面重新打开应用，或刷新页面后重试"))
+      }
+      return Promise.reject(new Error(`服务返回了非预期的内容（可能是登录态失效或代理拦截）：${text || "空响应"}`))
+    }
     return response
   },
   (error) => {

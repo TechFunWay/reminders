@@ -137,7 +137,62 @@ func handleSetupRequired(db *gorm.DB) gin.HandlerFunc {
 	}
 }
 
-func handleRegister(db *gorm.DB) gin.HandlerFunc {
+// appSessionCookieName 是应用自己的会话 Cookie 名。必须与 middleware 里
+// authenticate 读取的 `c.Cookie("token")` 保持一致，否则种下去也没人认。
+const appSessionCookieName = "token"
+
+// setAppSessionCookie 在飞牛网关域上种下应用会话 Cookie。
+//
+// 为什么必须有它：网关域上飞牛接入层会把请求里的 Authorization 当成它自己的
+// 会话 token，应用自己的 JWT 带上去只会换来 `200 text/plain "invalid token"`，
+// 请求根本到不了应用（见 AGENTS.md 的 fnOS gateway 一节）。所以前端在网关域
+// 不带 Authorization，账密登录换来的会话只能靠这个 HttpOnly Cookie 维持——
+// 缺了它，登录接口 200 之后每个业务请求仍然 401，用户被卡在登录页。
+//
+// gatewayPrefix 为空表示不是飞牛部署（或直连端口语境），不种 Cookie，
+// 保持原先「只靠 Authorization」的行为不变。
+func setAppSessionCookie(c *gin.Context, gatewayPrefix, token string, maxAge int) {
+	if gatewayPrefix == "" || token == "" {
+		return
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     appSessionCookieName,
+		Value:    token,
+		Path:     gatewayPrefix,
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		// 飞牛网关在局域网走明文 http，Secure 会让浏览器直接拒发这个 Cookie。
+		Secure: false,
+	})
+}
+
+// clearAppSessionCookie 清掉应用会话 Cookie。退出登录、以及飞牛一键登录/绑定
+// 这两条「会话归网关所有」的流程都要调它：残留的 Cookie 会抢在网关隐式认人
+// 之前把用户按回账密登录的那个账号，表现为「退出后刷新又登录上了」。
+func clearAppSessionCookie(c *gin.Context, gatewayPrefix string) {
+	if gatewayPrefix == "" {
+		return
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     appSessionCookieName,
+		Value:    "",
+		Path:     gatewayPrefix,
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   false,
+	})
+}
+
+// sessionToken 从登录/注册结果里取 JWT。结果结构由 user 包统一生成，
+// 取不到就返回空串，由 setAppSessionCookie 自己忽略。
+func sessionToken(result map[string]interface{}) string {
+	token, _ := result["token"].(string)
+	return token
+}
+
+func handleRegister(db *gorm.DB, gatewayPrefix string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req struct {
 			Username string `json:"username" binding:"required"`
@@ -164,11 +219,12 @@ func handleRegister(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
+		setAppSessionCookie(c, gatewayPrefix, sessionToken(result), 7*24*3600)
 		response.Success(c, result)
 	}
 }
 
-func handleLogin(db *gorm.DB) gin.HandlerFunc {
+func handleLogin(db *gorm.DB, gatewayPrefix string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req struct {
 			Username    string `json:"username" binding:"required"`
@@ -196,6 +252,7 @@ func handleLogin(db *gorm.DB) gin.HandlerFunc {
 		}
 		audit.Log(db, c, "login", "user", c.GetUint("userID"), "用户登录")
 
+		setAppSessionCookie(c, gatewayPrefix, sessionToken(result), 7*24*3600)
 		response.Success(c, result)
 	}
 }
@@ -362,7 +419,7 @@ func handleCheckAuth(db *gorm.DB) gin.HandlerFunc {
 // 用户主动登出了，别再自动放行」。两种环境返回同样的结果，前端不必分支。
 //
 // 这里刻意用 OptionalAuth：退出必须幂等，重复点击或会话已失效也应返回成功。
-func handleLogout(db *gorm.DB) gin.HandlerFunc {
+func handleLogout(db *gorm.DB, gatewayPrefix string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID, _ := c.Get("userID")
 		uid, _ := userID.(uint)
@@ -373,6 +430,8 @@ func handleLogout(db *gorm.DB) gin.HandlerFunc {
 		if uid != 0 {
 			audit.Log(db, c, "logout", "user", uid, "用户退出登录")
 		}
+		// Cookie 不分监听器：直连端口上退出也要清，否则网关域那边仍带着它。
+		clearAppSessionCookie(c, gatewayPrefix)
 		response.Success(c, nil)
 	}
 }
@@ -621,10 +680,18 @@ func handleResetPassword(db *gorm.DB) gin.HandlerFunc {
 }
 
 // RegisterRoutes wires user and authentication routes.
-func RegisterRoutes(publicGroup *gin.RouterGroup, optionalAuthGroup *gin.RouterGroup, authGroup *gin.RouterGroup, adminGroup *gin.RouterGroup, db *gorm.DB, fnOSApp bool, servicePort string) {
+func RegisterRoutes(publicGroup *gin.RouterGroup, optionalAuthGroup *gin.RouterGroup, authGroup *gin.RouterGroup, adminGroup *gin.RouterGroup, db *gorm.DB, fnOSApp bool, servicePort, gatewayCookiePath string) {
 	publicGroup.GET("/auth/setup-required", handleSetupRequired(db))
-	publicGroup.POST("/auth/register", handleRegister(db))
-	publicGroup.POST("/auth/login", handleLogin(db))
+	// 飞牛网关域上账密会话必须落成 HttpOnly 会话 Cookie：网关域不允许带
+	// 应用自己的 Authorization（接入层会当成它自己的会话 token 直接回
+	// "invalid token"），前端只能靠 Cookie 维持登录态。直连端口没有这个问题，
+	// 非飞牛部署传空前缀即不种 Cookie，行为与以前一致。
+	gatewayPrefix := ""
+	if fnOSApp {
+		gatewayPrefix = gatewayCookiePath
+	}
+	publicGroup.POST("/auth/register", handleRegister(db, gatewayPrefix))
+	publicGroup.POST("/auth/login", handleLogin(db, gatewayPrefix))
 	if fnOSApp {
 		// Minted only for requests that arrived through the gateway unix socket:
 		// the browser session was already verified by fnOS and the identity
@@ -702,7 +769,7 @@ func RegisterRoutes(publicGroup *gin.RouterGroup, optionalAuthGroup *gin.RouterG
 
 	// 退出登录走 optionalAuth：会话已失效时重复调用也必须成功（幂等），
 	// 网关域上它还会落一条「别再自动认人」的持久化标记（见 handleLogout）。
-	optionalAuthGroup.POST("/auth/logout", handleLogout(db))
+	optionalAuthGroup.POST("/auth/logout", handleLogout(db, gatewayPrefix))
 
 	adminGroup.GET("/users", handleGetAllUsers(db))
 	adminGroup.PUT("/users/:id", handleUpdateUser(db))

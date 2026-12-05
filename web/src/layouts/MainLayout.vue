@@ -142,7 +142,7 @@
         </div>
       </header>
 
-      <main class="px-4 pb-[calc(4.25rem+env(safe-area-inset-bottom))] pt-2.5 sm:px-6 sm:pt-6 lg:px-8 lg:pb-10 xl:px-10">
+      <main class="px-4 pb-[calc(5rem+env(safe-area-inset-bottom))] pt-2.5 sm:px-6 sm:pt-6 lg:px-8 lg:pb-10 xl:px-10">
         <!-- 赞赏横幅：管理员可见；点击或关闭后本版本隐藏，升级到新版本后再次显示 -->
         <div v-if="supportStore.bannerVisible" class="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs sm:mb-3 sm:rounded-2xl sm:px-4 sm:py-3 sm:text-sm">
           <span class="min-w-0 truncate text-foreground">
@@ -604,13 +604,20 @@ onBeforeUnmount(() => {
 .topbar { @apply sticky top-0 z-30 flex h-12 items-center border-b border-border/70 bg-background/75 px-3.5 backdrop-blur-xl sm:h-16 sm:px-6 lg:h-[76px] lg:px-8 xl:px-10; }
 .icon-button { @apply flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-muted hover:text-foreground sm:h-10 sm:w-10; }
 .avatar { @apply flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-indigo-500 text-sm font-extrabold text-white shadow-sm sm:h-9 sm:w-9; }
-.mobile-tabbar { @apply fixed inset-x-2 bottom-[calc(0.5rem+env(safe-area-inset-bottom))] z-40 flex h-14 items-center justify-around rounded-2xl border border-white/30 bg-surface/90 px-1.5 shadow-[0_14px_40px_-18px_rgba(15,23,42,.45)] backdrop-blur-2xl transition-all duration-200 lg:hidden; }
+/* 手机端底栏紧贴屏幕底部（2026-12-05 用户报「悬空、底部内容透出来」）：
+   早期是 inset-x-2 + bottom-0.5rem + rounded-2xl 的悬浮胶囊，左右和下方都留缝，
+   滚动内容会从缝里露出来，观感像一条飘在页面上的卡片。现在改为通栏贴底：
+   左右不留边、下方不留缝、只保留上边框；安全区用 padding-bottom 撑在栏内，
+   不改变 56px 的按钮行高。 */
+.mobile-tabbar { @apply fixed inset-x-0 bottom-0 z-40 flex items-center justify-around border-t border-border/70 bg-surface px-1.5 transition-all duration-200 lg:hidden; height: calc(3.5rem + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); }
 .mobile-tabbar-hidden { @apply pointer-events-none translate-y-28 opacity-0; }
 .mobile-tab { @apply flex w-14 flex-col items-center gap-0.5 text-muted-foreground transition; }
 .mobile-tab span { @apply flex h-6 w-6 items-center justify-center; }
 .mobile-tab small { @apply text-[10px] font-semibold; }
 .mobile-tab.active { @apply text-brand-500; }
-.mobile-add { @apply -mt-6 flex h-12 w-12 items-center justify-center rounded-full border-4 border-background bg-gradient-to-br from-blue-500 to-indigo-500 text-white shadow-[0_12px_28px_-8px_rgba(59,130,246,.8)]; }
+/* 中间的「新建」按钮上凸出底栏一截，形成悬浮强调；描边用底栏同色（surface），
+   底栏贴底后才不会出现一圈和底色不同的环。 */
+.mobile-add { @apply -mt-7 flex h-12 w-12 items-center justify-center rounded-full border-4 border-surface bg-gradient-to-br from-blue-500 to-indigo-500 text-white shadow-[0_12px_28px_-8px_rgba(59,130,246,.8)]; }
 .page-enter-active, .page-leave-active { transition: opacity .18s ease, transform .18s ease; }
 .page-enter-from { opacity: 0; transform: translateY(5px); }
 .page-leave-to { opacity: 0; transform: translateY(-3px); }

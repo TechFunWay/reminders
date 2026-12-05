@@ -22,13 +22,17 @@ var repeatRules = map[string]bool{
 }
 
 type SaveReminderInput struct {
-	Title      string     `json:"title"`
-	Notes      string     `json:"notes"`
-	ListID     uint       `json:"list_id"`
-	Priority   int        `json:"priority"`
-	DueAt      *time.Time `json:"due_at"`
-	AllDay     bool       `json:"all_day"`
-	RepeatRule string     `json:"repeat_rule"`
+	Title    string     `json:"title"`
+	Notes    string     `json:"notes"`
+	ListID   uint       `json:"list_id"`
+	Priority int        `json:"priority"`
+	DueAt    *time.Time `json:"due_at"`
+	AllDay   bool       `json:"all_day"`
+	// DailyNotifyTime 让「没有日期」的提醒也能每天定时通知，格式 "HH:MM"
+	// （Asia/Shanghai）。为空表示不做每日通知。DueAt 非空时它会被清空：
+	// 有具体日期时间的提醒由 DueAt 驱动，两套时间同时存在只会互相打架。
+	DailyNotifyTime string `json:"daily_notify_time"`
+	RepeatRule      string `json:"repeat_rule"`
 	// Calendar selects "solar" (default) or "lunar" recurrence for the
 	// monthly/yearly rules. The deprecated repeat_rule value "yearly_lunar"
 	// is normalized to RepeatRule=yearly + Calendar=lunar on save.
@@ -136,6 +140,19 @@ func validateReminderInput(in *SaveReminderInput) error {
 	if in.RepeatNotifyCount < 0 || in.RepeatNotifyCount > 1000 {
 		return errors.New("过期提醒次数应在 1–1000 次之间，0 表示不限")
 	}
+	// 每日通知时刻：只对「没有具体日期」的提醒生效。有日期时按 DueAt 投递，
+	// 这里直接清空，避免用户既设了日期又设了每日时刻、实际只按其中一个走
+	// 却看不出来是哪个在生效。
+	in.DailyNotifyTime = strings.TrimSpace(in.DailyNotifyTime)
+	if in.DueAt != nil {
+		in.DailyNotifyTime = ""
+	} else if in.DailyNotifyTime != "" {
+		normalized, err := normalizeDailyNotifyTime(in.DailyNotifyTime)
+		if err != nil {
+			return err
+		}
+		in.DailyNotifyTime = normalized
+	}
 	// 没有循环规则时，间隔与次数上限都没有意义；清零保证存储口径一致，
 	// 也避免用户先把「每天×3」再改成「不重复」后残留一个假的系列上限。
 	if in.RepeatRule == "none" {
@@ -208,7 +225,8 @@ func createReminder(db *gorm.DB, userID uint, in SaveReminderInput) (ReminderDTO
 		created = Reminder{
 			UserID: userID, ListID: in.ListID, Title: in.Title, Notes: in.Notes,
 			Priority: in.Priority, DueAt: in.DueAt, AllDay: in.AllDay,
-			RepeatRule: in.RepeatRule, Calendar: in.Calendar, LunarAnchor: in.LunarAnchor,
+			DailyNotifyTime: in.DailyNotifyTime,
+			RepeatRule:      in.RepeatRule, Calendar: in.Calendar, LunarAnchor: in.LunarAnchor,
 			RepeatInterval: in.RepeatInterval, RepeatCount: in.RepeatCount,
 			RepeatNotifyMinutes: in.RepeatNotifyMinutes, RepeatNotifyCount: in.RepeatNotifyCount,
 			Version: 1,
@@ -253,6 +271,7 @@ func updateReminder(db *gorm.DB, userID, reminderID uint, in SaveReminderInput) 
 		existing.Priority = in.Priority
 		existing.DueAt = in.DueAt
 		existing.AllDay = in.AllDay
+		existing.DailyNotifyTime = in.DailyNotifyTime
 		existing.RepeatRule = in.RepeatRule
 		existing.Calendar = in.Calendar
 		existing.LunarAnchor = in.LunarAnchor
@@ -341,7 +360,12 @@ func rebuildJobs(tx *gorm.DB, reminder Reminder, channels []string) error {
 		return err
 	}
 	if reminder.DueAt == nil || reminder.CompletedAt != nil {
-		return nil
+		// 没有具体日期但有「每日通知时刻」的提醒照样要排任务：每天那个时刻
+		// 发一次，直到完成或清空该时刻（完成时 CompletedAt 非空，这里不再排）。
+		if reminder.CompletedAt != nil || reminder.DueAt != nil || reminder.DailyNotifyTime == "" {
+			return nil
+		}
+		return rebuildDailyJobs(tx, reminder, channels)
 	}
 	// Keep all delivery timestamps in UTC. This matters for SQLite because the
 	// scheduler's timestamp predicate compares the stored values as text.
@@ -362,6 +386,99 @@ func rebuildJobs(tx *gorm.DB, reminder Reminder, channels []string) error {
 			Columns: []clause.Column{{Name: "reminder_id"}, {Name: "channel"}, {Name: "scheduled_for"}},
 			DoUpdates: clause.Assignments(map[string]interface{}{
 				"run_at": runAt, "status": "pending", "attempt_count": 0,
+				"next_attempt_at": nil, "locked_at": nil, "worker_id": "",
+				"idempotency_key": job.IdempotencyKey, "last_error_code": "",
+				"last_error_message": "", "external_message_id": "",
+			}),
+		}).Create(&job).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// normalizeDailyNotifyTime 校验并规整「每日通知时刻」。接受 "9:00"、"09:00"、
+// "09:00:00" 三种常见写法，统一存成 "HH:MM"；不合法时返回中文提示，由接口
+// 原样透出（前端弹 toast，而不是笼统的「保存失败」）。
+func normalizeDailyNotifyTime(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	parts := strings.Split(raw, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return "", errors.New("每日通知时间格式应为 HH:MM，例如 09:00")
+	}
+	hour, errHour := strconv.Atoi(strings.TrimSpace(parts[0]))
+	minute, errMinute := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errHour != nil || errMinute != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+		return "", errors.New("每日通知时间应为 00:00 到 23:59 之间的时刻")
+	}
+	return fmt.Sprintf("%02d:%02d", hour, minute), nil
+}
+
+// dailyNotifySlot 返回「今天（或明天）的 HH:MM」对应的绝对时间点。loc 固定为
+// Asia/Shanghai，与本应用其它时间语义一致；跨夏令时等极端情况由调用方按
+// 日历逐日推进处理，不在这里做时区推算。
+func dailyNotifySlot(day time.Time, hhmm string, loc *time.Location) (time.Time, bool) {
+	parts := strings.Split(hhmm, ":")
+	if len(parts) != 2 {
+		return time.Time{}, false
+	}
+	hour, errHour := strconv.Atoi(parts[0])
+	minute, errMinute := strconv.Atoi(parts[1])
+	if errHour != nil || errMinute != nil {
+		return time.Time{}, false
+	}
+	local := day.In(loc)
+	return time.Date(local.Year(), local.Month(), local.Day(), hour, minute, 0, 0, loc), true
+}
+
+// rebuildDailyJobs 给「没有日期、只有每日通知时刻」的提醒排下一次投递。
+//
+// 为什么只排一次而不是一次排很多天：用户随时可能改时刻、清空时刻或完成提醒，
+// 一次只保留一个待投递任务，改动时只需取消这一个；每次投递成功后由调度器
+// （见 dispatcher.go 的 rollDailyJob）接着排下一天，链条永远不会跑在用户的
+// 当前设置前面。
+func rebuildDailyJobs(tx *gorm.DB, reminder Reminder, channels []string) error {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		loc = time.Local
+	}
+	now := time.Now()
+	var slot time.Time
+	ok := false
+	// 「稍后提醒」优先：用户点了稍后，就该在那个时刻响，而不是等下一次每日时刻。
+	// 稍后时间过后，rollDailyJob 会把链条接回每日节奏。
+	if reminder.SnoozedUntil != nil && reminder.SnoozedUntil.After(now) {
+		slot, ok = *reminder.SnoozedUntil, true
+	} else {
+		slot, ok = dailyNotifySlot(now, reminder.DailyNotifyTime, loc)
+		if !ok {
+			return nil
+		}
+		// 今天的时刻已经过去（或正好是现在）就顺延到明天：新建提醒不该立刻弹一条
+		// 「今天的 09:00」通知，那会让用户以为设置错了。
+		if !slot.After(now) {
+			slot, ok = dailyNotifySlot(now.AddDate(0, 0, 1), reminder.DailyNotifyTime, loc)
+			if !ok {
+				return nil
+			}
+		}
+	}
+	scheduledFor := slot.UTC()
+	for _, ch := range channels {
+		raw := fmt.Sprintf("%d|%s|%s|daily", reminder.ID, scheduledFor.Format(time.RFC3339Nano), ch)
+		sum := sha256.Sum256([]byte(raw))
+		job := DeliveryJob{
+			UserID: reminder.UserID, ReminderID: reminder.ID, Channel: ch,
+			ScheduledFor: scheduledFor, RunAt: scheduledFor, Status: "pending",
+			IdempotencyKey: hex.EncodeToString(sum[:]),
+		}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "reminder_id"}, {Name: "channel"}, {Name: "scheduled_for"}},
+			DoUpdates: clause.Assignments(map[string]interface{}{
+				"run_at": scheduledFor, "status": "pending", "attempt_count": 0,
 				"next_attempt_at": nil, "locked_at": nil, "worker_id": "",
 				"idempotency_key": job.IdempotencyKey, "last_error_code": "",
 				"last_error_message": "", "external_message_id": "",
@@ -418,9 +535,11 @@ func listReminders(db *gorm.DB, userID uint, view, query string, listID uint) ([
 	endToday := startToday.AddDate(0, 0, 1)
 	switch view {
 	case "today":
-		q = q.Where("completed_at IS NULL AND due_at IS NOT NULL AND due_at < ?", endToday)
+		// 「每日通知」的提醒没有 due_at，但它每天都会在固定时刻提醒，属于
+		// 今天该做的事，必须出现在「今天」里，否则用户设了却看不到。
+		q = q.Where("completed_at IS NULL AND ((due_at IS NOT NULL AND due_at < ?) OR daily_notify_time <> '')", endToday)
 	case "planned":
-		q = q.Where("completed_at IS NULL AND due_at IS NOT NULL")
+		q = q.Where("completed_at IS NULL AND (due_at IS NOT NULL OR daily_notify_time <> '')")
 	case "timeline":
 		// 时间线视图按到期日把过去（含已完成）与未来的安排排在同一条轴上，
 		// 只要求有 due_at，不区分完成状态。
