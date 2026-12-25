@@ -502,7 +502,7 @@ func TestFnOSListensOnPortAndGatewaySocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	listeners, err := listen(config.Config{
-		Port: 0, FnOSApp: true, GatewaySocket: socket, GatewayPrefix: "/app/techfunway-reminders",
+		Port: 0, Host: "127.0.0.1", FnOSApp: true, GatewaySocket: socket, GatewayPrefix: "/app/techfunway-reminders",
 	})
 	if err != nil {
 		t.Fatalf("listen fnos: %v", err)
@@ -518,13 +518,24 @@ func TestFnOSListensOnPortAndGatewaySocket(t *testing.T) {
 	}
 }
 
-func TestFnOSDirectPortRedirectsToGatewayPrefix(t *testing.T) {
-	r, _ := setupFnOSTestRouter(t)
-	handler := newDirectHandler(r, config.Config{FnOSApp: true, GatewayPrefix: "/app/techfunway-reminders"})
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
-	if w.Code != http.StatusTemporaryRedirect || w.Header().Get("Location") != "/app/techfunway-reminders/" {
-		t.Fatalf("direct fnos entry = status %d location %q", w.Code, w.Header().Get("Location"))
+func TestDirectHandlerStripsGatewayIdentityHeaders(t *testing.T) {
+	handler := stripGatewayHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, name := range []string{"X-Trim-Userid", "X-Trim-Username", "X-Trim-Isadmin", "X-Trim-Custom"} {
+			if got := r.Header.Get(name); got != "" {
+				t.Errorf("%s was not stripped: %q", name, got)
+			}
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Header.Set("X-Trim-Userid", "42")
+	req.Header.Set("X-Trim-Username", "forged")
+	req.Header.Set("X-Trim-Isadmin", "true")
+	req.Header.Set("X-Trim-Custom", "forged")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d", recorder.Code)
 	}
 }
 

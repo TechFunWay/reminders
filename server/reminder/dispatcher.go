@@ -2,8 +2,6 @@ package reminder
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -28,28 +26,47 @@ func dispatchDueJobs(db *gorm.DB) {
 	// future reminder appear due immediately.
 	now := time.Now().UTC()
 	staleBefore := now.Add(-5 * time.Minute)
+	// 外部发送可能已被服务端接收；崩溃后不自动重发，只标记结果不确定。
+	_ = db.Model(&DeliveryJob{}).
+		Where("status = ? AND locked_at < ? AND send_started_at IS NOT NULL AND channel != ?", "processing", staleBefore, ChannelInApp).
+		Updates(map[string]interface{}{"status": "failed", "last_error_code": "PROVIDER_SEND_UNCERTAIN", "last_error_message": "发送过程中进程中断，结果不确定，未自动重试", "locked_at": nil, "worker_id": ""}).Error
 	_ = db.Model(&DeliveryJob{}).
 		Where("status = ? AND locked_at < ?", "processing", staleBefore).
 		Updates(map[string]interface{}{"status": "retry", "next_attempt_at": now, "worker_id": "", "locked_at": nil}).Error
 
 	var jobs []DeliveryJob
 	if err := db.Where(
-		"(status = ? AND run_at <= ?) OR (status = ? AND next_attempt_at <= ?)",
-		"pending", now, "retry", now,
+		"(status = ? AND run_at <= ?) OR (status = ? AND next_attempt_at <= ?) OR (status = ? AND finalized_at IS NULL)",
+		"pending", now, "retry", now, "succeeded",
 	).Order("run_at ASC, id ASC").Limit(100).Find(&jobs).Error; err != nil {
 		logger.Error("reminder: scan delivery jobs: %v", err)
 		return
 	}
+	// 有界并发避免慢邮件/机器人阻塞全部提醒；SQLite 写事务仍串行，外部 I/O 并行。
+	const workers = 4
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
 	for _, job := range jobs {
-		processJob(db, job)
+		if job.Status == "succeeded" && job.FinalizedAt == nil {
+			finalizeJob(db, job)
+			continue
+		}
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(j DeliveryJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			processJob(db, j)
+		}(job)
 	}
+	wg.Wait()
 }
 
 func processJob(db *gorm.DB, candidate DeliveryJob) {
 	now := time.Now().UTC()
 	workerID := fmt.Sprintf("local-%d", now.UnixNano())
 	result := db.Model(&DeliveryJob{}).
-		Where("id = ? AND status IN ?", candidate.ID, []string{"pending", "retry"}).
+		Where("id = ? AND ((status = ? AND run_at <= ?) OR (status = ? AND next_attempt_at <= ?))", candidate.ID, "pending", now, "retry", now).
 		Updates(map[string]interface{}{"status": "processing", "locked_at": &now, "worker_id": workerID})
 	if result.Error != nil || result.RowsAffected != 1 {
 		return
@@ -57,6 +74,14 @@ func processJob(db *gorm.DB, candidate DeliveryJob) {
 
 	var job DeliveryJob
 	if err := db.First(&job, candidate.ID).Error; err != nil {
+		return
+	}
+	// 认领与扫描之间任务可能被改成未来时间；加载后再复核一次，避免旧候选
+	// 把“周末顺延到周一”的任务周六提前发出去。
+	if (job.Status == "pending" && job.RunAt.After(now)) || (job.Status == "retry" && (job.NextAttemptAt == nil || job.NextAttemptAt.After(now))) {
+		_ = db.Model(&DeliveryJob{}).Where("id = ?", job.ID).Updates(map[string]interface{}{
+			"status": "pending", "locked_at": nil, "worker_id": "",
+		}).Error
 		return
 	}
 	var item Reminder
@@ -68,34 +93,41 @@ func processJob(db *gorm.DB, candidate DeliveryJob) {
 		finishCancelled(db, job.ID, "REMINDER_CHANGED")
 		return
 	}
-	// 「每日通知时刻」的提醒没有 DueAt，任务按天滚动，不能走下面的 DueAt 比对；
-	// 它的有效性只取决于用户当前设置是否还保留着那个时刻。
-	if item.DueAt == nil {
-		if item.DailyNotifyTime == "" {
-			finishCancelled(db, job.ID, "REMINDER_CHANGED")
-			return
-		}
-		// 稍后提醒期间只允许「稍后时刻」那条任务：用户又改了时刻或再次稍后，
-		// 旧任务与当前设置对不上，直接作废，避免同一个时刻连发两条。
-		if item.SnoozedUntil != nil && !sameInstant(*item.SnoozedUntil, job.ScheduledFor) {
-			finishCancelled(db, job.ID, "REMINDER_CHANGED")
-			return
-		}
-	} else {
-		// 过期重复提醒的链条任务按“到期时间 + k×间隔”落在 DueAt 之后，属于预期；
-		// 其余 ScheduledFor 与 DueAt 不一致的任务都是过期 occurrence 的陈旧任务。
-		if !sameInstant(*item.DueAt, job.ScheduledFor) &&
-			!(item.RepeatNotifyMinutes > 0 && job.ScheduledFor.After(*item.DueAt)) {
-			finishCancelled(db, job.ID, "REMINDER_CHANGED")
-			return
-		}
+	if job.ReminderVersion != 0 && job.ReminderVersion != item.Version {
+		finishCancelled(db, job.ID, "REMINDER_CHANGED")
+		return
 	}
+
+	if !validJobForReminder(item, job, now) {
+		code := "REMINDER_CHANGED"
+		if job.Kind == "advance" && item.DueAt != nil && now.After(*item.DueAt) {
+			code = "ADVANCE_EXPIRED"
+		}
+		finishCancelled(db, job.ID, code)
+		return
+	}
+
 	var link ReminderChannel
 	if err := db.Where("reminder_id = ? AND user_id = ? AND channel = ? AND enabled = ?", item.ID, item.UserID, job.Channel, true).First(&link).Error; err != nil {
 		finishCancelled(db, job.ID, "CHANNEL_DISABLED")
 		return
 	}
+	var list List
+	if err := db.Where("id = ? AND user_id = ? AND deleted_at IS NULL", item.ListID, item.UserID).First(&list).Error; err == nil {
+		item.ListName = list.Name
+	}
+	item.JobID = job.ID
+	item.JobKind = job.Kind
+	item.JobSequence = job.Sequence
+	item.JobRunAt = job.RunAt
 
+	if job.Channel != ChannelInApp {
+		sendStarted := time.Now().UTC()
+		claim := db.Model(&DeliveryJob{}).Where("id = ? AND status = ? AND worker_id = ?", job.ID, "processing", workerID).Update("send_started_at", &sendStarted)
+		if claim.Error != nil || claim.RowsAffected != 1 {
+			return
+		}
+	}
 	started := time.Now().UTC()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	sendResult, err := sendChannel(ctx, db, job.Channel, job.UserID, item, job.IdempotencyKey, parseChannelTargets(link.Targets))
@@ -110,24 +142,22 @@ func processJob(db *gorm.DB, candidate DeliveryJob) {
 	if err == nil {
 		attempt.Result = "success"
 		attempt.ResponseSummary = "sent"
-		_ = db.Transaction(func(tx *gorm.DB) error {
+		// 先独立提交投递成功：后续排程失败只能重试排程，不能把已成功发送重新变回
+		// retry，否则邮件/机器人等无服务端幂等键的渠道会重复投递。
+		if txErr := db.Transaction(func(tx *gorm.DB) error {
 			if e := tx.Create(&attempt).Error; e != nil {
 				return e
 			}
-			if e := tx.Model(&DeliveryJob{}).Where("id = ?", job.ID).Updates(map[string]interface{}{
+			return tx.Model(&DeliveryJob{}).Where("id = ?", job.ID).Updates(map[string]interface{}{
 				"status": "succeeded", "attempt_count": attemptNo,
 				"external_message_id": sendResult.ExternalID, "locked_at": nil, "worker_id": "",
 				"last_error_code": "", "last_error_message": "",
-			}).Error; e != nil {
-				return e
-			}
-			// The send succeeded and the user has not completed the reminder
-			// yet, so queue the next notification for repeat-notify reminders.
-			if err := scheduleRepeatNotify(tx, item, job); err != nil {
-				return err
-			}
-			return rollDailyJob(tx, item, job)
-		})
+			}).Error
+		}); txErr != nil {
+			logger.Error("reminder: persist successful delivery %d: %v", job.ID, txErr)
+			return
+		}
+		finalizeJob(db, job)
 		if job.Channel != ChannelInApp {
 			_ = db.Model(&ChannelBinding{}).Where("user_id = ? AND channel = ?", job.UserID, job.Channel).Updates(map[string]interface{}{"last_error_code": "", "last_error_at": nil}).Error
 		}
@@ -183,11 +213,117 @@ func processJob(db *gorm.DB, candidate DeliveryJob) {
 			return e
 		}
 		return tx.Model(&DeliveryJob{}).Where("id = ?", job.ID).Updates(map[string]interface{}{
-			"status": "retry", "attempt_count": attemptNo, "next_attempt_at": &next,
+			"status": "retry", "attempt_count": attemptNo, "next_attempt_at": &next, "send_started_at": nil,
 			"locked_at": nil, "worker_id": "", "last_error_code": classified.Code,
 			"last_error_message": truncateRunes(classified.Message, 280),
 		}).Error
 	})
+}
+
+func finalizeJob(db *gorm.DB, job DeliveryJob) {
+	scheduleErr := db.Transaction(func(tx *gorm.DB) error {
+		var scheduleErr error
+		// 发送成功后再次锁定提醒复核：完成/删除/编辑与发送并发时，不再排后续任务。
+		var current Reminder
+		if e := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND user_id = ? AND deleted_at IS NULL", job.ReminderID, job.UserID).
+			First(&current).Error; e != nil {
+			if errors.Is(e, gorm.ErrRecordNotFound) {
+				scheduleErr = nil
+			} else {
+				return e
+			}
+		} else if current.CompletedAt == nil && (job.ReminderVersion == 0 || current.Version == job.ReminderVersion) {
+			switch {
+			case job.Kind == "advance":
+				scheduleErr = nil
+			case job.Kind == "snooze":
+				if current.SnoozedUntil != nil && sameInstant(*current.SnoozedUntil, job.ScheduledFor) {
+					current.SnoozedUntil = nil
+					if e := tx.Save(&current).Error; e != nil {
+						return e
+					}
+					if current.DueAt != nil {
+						if current.DueAt.After(time.Now()) {
+							channels, e := enabledChannels(tx, current)
+							if e != nil {
+								return e
+							}
+							scheduleErr = rebuildJobsPreservingSnooze(tx, current, channels)
+						} else {
+							scheduleErr = scheduleRepeatNotify(tx, current, job)
+						}
+					} else {
+						scheduleErr = rollDailyJob(tx, current, job)
+					}
+				}
+			case current.DueAt == nil:
+				scheduleErr = rollDailyJob(tx, current, job)
+			default:
+				scheduleErr = scheduleRepeatNotify(tx, current, job)
+			}
+		}
+		if scheduleErr != nil {
+			return scheduleErr
+		}
+		now := time.Now().UTC()
+		return tx.Model(&DeliveryJob{}).Where("id = ? AND status = ? AND finalized_at IS NULL", job.ID, "succeeded").Update("finalized_at", &now).Error
+	})
+	if scheduleErr != nil {
+		logger.Error("reminder: schedule after delivery %d: %v", job.ID, scheduleErr)
+	}
+}
+
+func validJobForReminder(item Reminder, job DeliveryJob, now time.Time) bool {
+	if job.OccurrenceAt != nil && item.DueAt != nil && !sameInstant(*job.OccurrenceAt, *item.DueAt) {
+		return false
+	}
+	if item.DueAt == nil {
+		if item.DailyNotifyTime == "" {
+			return false
+		}
+		if job.Kind == "snooze" {
+			if job.ReminderVersion != 0 && job.ReminderVersion != item.Version {
+				return false
+			}
+			if item.SnoozedUntil != nil {
+				return sameInstant(*item.SnoozedUntil, job.ScheduledFor)
+			}
+			return job.OccurrenceAt != nil && sameInstant(*job.OccurrenceAt, job.ScheduledFor)
+		}
+		// 过期/失败的稍后状态对每日任务视为空；若时间仍未来则只允许稍后任务。
+		if item.SnoozedUntil != nil && item.SnoozedUntil.After(now) {
+			return false
+		}
+		return job.Kind == "" || job.Kind == "daily"
+	}
+	switch job.Kind {
+	case "advance":
+		return validAdvanceJob(item, job, now)
+	case "due", "":
+		if sameInstant(*item.DueAt, job.ScheduledFor) {
+			return true
+		}
+		// 兼容迁移前没有 kind 的逾期链条任务。
+		return job.Kind == "" && item.RepeatNotifyMinutes > 0 && job.ScheduledFor.After(*item.DueAt)
+	case "repeat":
+		return item.RepeatNotifyMinutes > 0 && !job.ScheduledFor.Before(*item.DueAt)
+	case "snooze":
+		if job.ReminderVersion != 0 && job.ReminderVersion != item.Version {
+			return false
+		}
+		if item.SnoozedUntil != nil {
+			return sameInstant(*item.SnoozedUntil, job.ScheduledFor)
+		}
+		// 首个渠道成功后已清掉 SnoozedUntil；同版本、同 occurrence 的其余
+		// 渠道任务仍须完成发送。编辑/再次稍后会提升版本并取消旧任务。
+		if item.DueAt != nil {
+			return job.OccurrenceAt != nil && sameInstant(*job.OccurrenceAt, *item.DueAt)
+		}
+		return job.OccurrenceAt != nil && sameInstant(*job.OccurrenceAt, job.ScheduledFor)
+	default:
+		return false
+	}
 }
 
 func finishCancelled(db *gorm.DB, jobID uint, code string) {
@@ -196,130 +332,100 @@ func finishCancelled(db *gorm.DB, jobID uint, code string) {
 	}).Error
 }
 
-// scheduleRepeatNotify queues the next notification for an uncompleted
-// repeat-notify reminder: one interval after the occurrence that just fired,
-// repeating until the user completes, edits or deletes the reminder — each of
-// those rebuilds or cancels pending jobs and thereby ends the chain. The
-// upsert keeps the chain idempotent and merges with a rebuilt job that lands
-// on the same occurrence (for example a daily rule with a one-day interval).
+// scheduleRepeatNotify 只由到期/逾期/稍后任务调用；提前任务不会触发逾期催办。
 func scheduleRepeatNotify(tx *gorm.DB, item Reminder, job DeliveryJob) error {
-	if item.RepeatNotifyMinutes <= 0 || item.DueAt == nil {
+	if job.Kind == "advance" || job.Kind == "daily" || item.RepeatNotifyMinutes <= 0 || item.DueAt == nil {
 		return nil
 	}
-	// 次数上限：一条 occurrence 催办够 N 次就停，不再往链条后面排。0 表示
-	// 不限（只在完成 / 编辑 / 删除时停）。
 	if item.RepeatNotifyCount > 0 {
-		// 到点那次不算「催办」，只数之后追加的通知，所以「再提醒 1 次」
-		// 就是到点 + 一次追加，用户看到的总通知数是 2。
-		if extra := repeatNotifySent(tx, item) - 1; extra >= item.RepeatNotifyCount {
+		// 当前任务刚标记 succeeded，计数包含它；到期任务也算 1 次基础通知。
+		sent, err := repeatNotifySent(tx, item, job.Channel)
+		if err != nil {
+			return err
+		}
+		if sent > item.RepeatNotifyCount {
 			return nil
 		}
 	}
 	next := job.ScheduledFor.Add(time.Duration(item.RepeatNotifyMinutes) * time.Minute)
-	// 逾期一段时间后才开启/重建链条时，被跳过的间隔不再逐个补发（避免一次性
-	// 轰炸一串过期通知），直接从现在起排下一个完整间隔。
+	// 仅工作日模式跳过周末逻辑槽，而不是把整条链平移到周一；否则服务器
+	// 停一个周末后会在周一晚间连续补发剩余次数。
+	if item.WorkdaysOnly {
+		for !isWorkday(next) {
+			next = next.Add(time.Duration(item.RepeatNotifyMinutes) * time.Minute)
+		}
+	}
 	if now := time.Now().UTC(); !next.After(now) {
 		next = now.Add(time.Duration(item.RepeatNotifyMinutes) * time.Minute)
 	}
-	raw := fmt.Sprintf("%d|%s|%s|chain", item.ID, job.Channel, next.UTC().Format(time.RFC3339Nano))
-	sum := sha256.Sum256([]byte(raw))
-	nextJob := DeliveryJob{
-		UserID: item.UserID, ReminderID: item.ID, Channel: job.Channel,
-		ScheduledFor: next, RunAt: next, Status: "pending",
-		IdempotencyKey: hex.EncodeToString(sum[:]),
+	runAt := adjustWorkday(next, item.WorkdaysOnly)
+	sequence := job.Sequence + 1
+	if job.Kind == "due" || job.Kind == "snooze" {
+		sequence = 1
 	}
-	return tx.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "reminder_id"}, {Name: "channel"}, {Name: "scheduled_for"}},
-		DoUpdates: clause.Assignments(map[string]interface{}{
-			"run_at": next, "status": "pending", "attempt_count": 0,
-			"next_attempt_at": nil, "locked_at": nil, "worker_id": "",
-			"idempotency_key": nextJob.IdempotencyKey, "last_error_code": "",
-			"last_error_message": "", "external_message_id": "",
-		}),
-	}).Create(&nextJob).Error
+	occurrence := item.DueAt.UTC()
+	return upsertDeliveryJob(tx, newDeliveryJob(item, job.Channel, next, runAt, "repeat", sequence, &occurrence))
 }
 
-// rollDailyJob queues tomorrow's notice for a reminder that only has a daily
-// notification time (no concrete date). The chain stops on its own when the
-// user completes the reminder, clears the time, or snoozes it — every one of
-// those paths cancels pending jobs via rebuildJobs, and the next scan finds
-// nothing to roll. The upsert keeps it idempotent if two scans overlap.
+// rollDailyJob 从本次逻辑 occurrence 的次日继续找下一个未来时刻，并按工作日过滤。
 func rollDailyJob(tx *gorm.DB, item Reminder, job DeliveryJob) error {
 	if item.DueAt != nil || item.DailyNotifyTime == "" || item.CompletedAt != nil {
 		return nil
 	}
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.Local
+	loc := shanghai()
+	base := job.ScheduledFor
+	if job.OccurrenceAt != nil {
+		base = *job.OccurrenceAt
 	}
-	// 从这次投递的那一天往后找「下一个还没到的 HH:MM」，避免因为服务器卡顿或
-	// 休眠错过了当天时刻而一次性补发多条历史通知。
-	next, ok := dailyNotifySlot(job.ScheduledFor.In(loc).AddDate(0, 0, 1), item.DailyNotifyTime, loc)
-	if !ok {
-		return nil
-	}
+	day := base.In(loc).AddDate(0, 0, 1)
 	now := time.Now()
-	for !next.After(now) {
-		candidate, ok := dailyNotifySlot(next.In(loc).AddDate(0, 0, 1), item.DailyNotifyTime, loc)
+	for {
+		next, ok := dailyNotifySlot(day, item.DailyNotifyTime, loc)
 		if !ok {
 			return nil
 		}
-		next = candidate
+		if item.WorkdaysOnly {
+			next = nextWorkday(next)
+		}
+		if next.After(now) {
+			occurrence := next.UTC()
+			return upsertDeliveryJob(tx, newDeliveryJob(item, job.Channel, occurrence, next, "daily", 0, &occurrence))
+		}
+		day = next.In(loc).AddDate(0, 0, 1)
 	}
-	scheduledFor := next.UTC()
-	raw := fmt.Sprintf("%d|%s|%s|daily", item.ID, scheduledFor.Format(time.RFC3339Nano), job.Channel)
-	sum := sha256.Sum256([]byte(raw))
-	nextJob := DeliveryJob{
-		UserID: item.UserID, ReminderID: item.ID, Channel: job.Channel,
-		ScheduledFor: scheduledFor, RunAt: scheduledFor, Status: "pending",
-		IdempotencyKey: hex.EncodeToString(sum[:]),
-	}
-	return tx.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "reminder_id"}, {Name: "channel"}, {Name: "scheduled_for"}},
-		DoUpdates: clause.Assignments(map[string]interface{}{
-			"run_at": scheduledFor, "status": "pending", "attempt_count": 0,
-			"next_attempt_at": nil, "locked_at": nil, "worker_id": "",
-			"idempotency_key": nextJob.IdempotencyKey, "last_error_code": "",
-			"last_error_message": "", "external_message_id": "",
-		}),
-	}).Create(&nextJob).Error
 }
 
-// repeatNotifySent counts the notices already delivered for the current
-// occurrence: the on-time job at DueAt plus every chain job after it. The
-// window always starts at DueAt (not at the job that just fired, otherwise
-// each chain job would only ever see itself), and ends at the next occurrence
-// so a repeating reminder never counts the next series' notices.
-func repeatNotifySent(tx *gorm.DB, item Reminder) int {
+// repeatNotifySent 按渠道统计当前 occurrence 的到期/逾期成功通知，避免多渠道
+// 时把别的渠道的投递次数也算进当前渠道的上限。
+func repeatNotifySent(tx *gorm.DB, item Reminder, channel string) (int, error) {
 	if item.DueAt == nil {
-		return 0
+		return 0, nil
 	}
 	lower := item.DueAt.UTC()
 	upper := occurrenceEnd(item)
 	if upper.IsZero() {
-		return 0
+		return 0, nil
 	}
 	var count int64
+	// 以 occurrence_at 归属计数，而不是 scheduled_for 时间窗；否则很晚的
+	// 稍后提醒会落在窗口外，导致 RepeatNotifyCount 永远封不住。
 	if err := tx.Model(&DeliveryJob{}).
-		Where("reminder_id = ? AND user_id = ? AND status = ? AND scheduled_for >= ? AND scheduled_for < ?",
-			item.ID, item.UserID, "succeeded", lower, upper).
+		Where("reminder_id = ? AND user_id = ? AND channel = ? AND status = ? AND kind IN ? AND (occurrence_at = ? OR (occurrence_at IS NULL AND scheduled_for >= ? AND scheduled_for < ?))",
+			item.ID, item.UserID, channel, "succeeded", []string{"due", "repeat", "snooze"}, lower, lower, upper).
 		Count(&count).Error; err != nil {
-		return 0
+		return 0, err
 	}
-	return int(count)
+	return int(count), nil
 }
 
-// occurrenceEnd returns the exclusive upper bound of one occurrence's chain:
-// the next due time for repeating reminders, otherwise the point where the
-// configured number of notices must have been used up.
 func occurrenceEnd(item Reminder) time.Time {
-	if item.RepeatNotifyCount <= 0 {
+	if item.DueAt == nil || item.RepeatNotifyCount <= 0 {
 		return time.Time{}
 	}
 	span := time.Duration(item.RepeatNotifyCount+1) * time.Duration(item.RepeatNotifyMinutes) * time.Minute
 	upper := item.DueAt.UTC().Add(span)
-	if item.DueAt != nil && item.RepeatRule != "" && item.RepeatRule != "none" {
-		if next, err := nextOccurrenceWithCalendar(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor, item.RepeatInterval); err == nil && next.Before(upper) {
+	if item.RepeatRule != "" && item.RepeatRule != "none" {
+		if next, err := nextOccurrenceWithAnchor(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor, item.RepeatInterval, item.RepeatAnchorAt); err == nil && next.Before(upper) {
 			return next.UTC()
 		}
 	}
@@ -344,6 +450,8 @@ func channelLabel(channel string) string {
 		return "钉钉群机器人"
 	case ChannelWeChat:
 		return "微信通知"
+	case ChannelBark:
+		return "Bark 推送"
 	default:
 		return "站内消息"
 	}

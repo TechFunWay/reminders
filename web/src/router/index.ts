@@ -38,6 +38,7 @@ const router = createRouter({
         { path: 'channels', name: 'Channels', component: () => import('../views/ChannelsView.vue'), meta: { title: '通知方式' } },
         { path: 'profile', name: 'Profile', component: () => import('../views/ProfileView.vue') },
         { path: 'settings', name: 'Settings', component: () => import('../views/SettingsView.vue') },
+        { path: 'tutorial', name: 'Tutorial', component: () => import('../views/TutorialView.vue'), meta: { title: '使用教程' } },
         { path: 'users', name: 'AdminUsers', component: () => import('../views/AdminUsersView.vue'), meta: { requiresAdmin: true } },
         { path: 'configs', name: 'AdminConfigs', component: () => import('../views/AdminConfigView.vue'), meta: { requiresAdmin: true } },
         // Provider credentials belong to “通知方式”; retain old URLs as a safe redirect.

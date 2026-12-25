@@ -58,7 +58,7 @@
           <div v-if="quickExpanded" class="mt-3 grid gap-2.5 rounded-2xl bg-muted/65 p-3 sm:mt-4 sm:grid-cols-2 sm:gap-3 sm:p-4 lg:grid-cols-4">
             <div class="field-label relative">
               日期时间
-              <button ref="quickDateAnchor" type="button" class="compact-input mt-1.5 flex h-9 w-full items-center justify-between px-3 text-left text-xs font-medium" :class="{ '!border-brand-500/50': quickDateOpen }" @click="quickDateOpen = !quickDateOpen">
+              <button ref="quickDateAnchor" type="button" class="compact-input mt-1.5 flex h-9 w-full items-center justify-between px-3 text-left text-base font-medium sm:text-sm" :class="{ '!border-brand-500/50': quickDateOpen }" @click="quickDateOpen = !quickDateOpen">
                 <span :class="{ 'text-muted-foreground/60': !quick.due_at }">{{ quick.due_at ? formatFullDue(quick.due_at) : '选择日期' }}</span>
                 <svg viewBox="0 0 24 24" class="h-3.5 w-3.5 text-muted-foreground" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2" stroke-width="1.8"/><path d="M8 3v4m8-4v4M3 10h18" stroke-width="1.8" stroke-linecap="round"/></svg>
               </button>
@@ -93,6 +93,24 @@
                 @update:count-value="quick.repeat_notify_count = $event"
               />
             </div>
+            <div class="field-label">
+              提前提醒
+              <AdvanceNotifySelect
+                class="mt-1.5"
+                :model-value="quick.advance_notify_minutes ?? 0"
+                :count-value="quick.advance_notify_count ?? 0"
+                :disabled="!quick.due_at"
+                @update:model-value="quick.advance_notify_minutes = $event"
+                @update:count-value="quick.advance_notify_count = $event"
+              />
+            </div>
+            <label class="flex min-h-10 cursor-pointer items-start gap-2 rounded-xl border border-border/70 bg-surface/70 p-2.5 text-[11px] font-medium text-foreground sm:col-span-2 lg:col-span-4">
+              <input v-model="quick.workdays_only" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-blue-600" />
+              <span class="min-w-0">
+                <strong class="block text-xs font-bold">仅工作日提醒</strong>
+                <small class="mt-0.5 block text-[10px] font-normal leading-4 text-muted-foreground">仅周一至周五，不含法定节假日和调休；周末到期顺延到下一工作日。</small>
+              </span>
+            </label>
             <p v-if="quick.calendar === 'lunar'" class="text-[10px] leading-4 text-muted-foreground sm:col-span-2 lg:col-span-4">已按农历循环：提醒按所选日期的农历月/日重复，腊月三十遇小年自动改为除夕当天，闰月日期遇无闰月年份自动用对应平月。</p>
             <div class="sm:col-span-2 lg:col-span-4">
               <p class="field-label mb-2">通知方式</p>
@@ -101,6 +119,13 @@
                   {{ channel.label }}
                 </button>
               </div>
+            </div>
+            <div class="sm:col-span-2 lg:col-span-4">
+              <NotificationTemplateSelect
+                :model-value="quick.template_id ?? 'default'"
+                :reminder="quick"
+                @update:model-value="quick.template_id = $event"
+              />
             </div>
             <!-- 底部提交按钮：手机端填完下方字段后无需滚回顶部再点添加 -->
             <div class="sm:col-span-2 lg:col-span-4">
@@ -159,6 +184,8 @@
             <span v-if="item.channels?.length">{{ item.channels.map(channelName).join(' · ') }}</span>
             <!-- 循环与催办徽标放在第二行：挤在标题旁边会把标题压成「每 3 天…」 -->
             <span v-if="item.repeat_rule !== 'none'" class="tiny-badge">{{ repeatBadge(item) }}</span>
+            <span v-if="(item.advance_notify_minutes ?? 0) > 0" class="tiny-badge">提前{{ item.advance_notify_count ?? 1 }}次</span>
+            <span v-if="item.workdays_only" class="tiny-badge">仅工作日</span>
             <span v-if="item.repeat_notify_minutes" class="tiny-badge">过期提醒</span>
             <span v-if="!item.due_at && item.daily_notify_time" class="tiny-badge">每日通知</span>
           </div>
@@ -188,11 +215,11 @@
     <Transition name="drawer">
       <div v-if="editorOpen" class="fixed inset-0 z-[70] flex justify-end">
         <div class="absolute inset-0 bg-slate-950/25 backdrop-blur-sm" @click="closeEditor"></div>
-        <aside class="editor-panel">
+        <aside ref="editorPanel" class="editor-panel" role="dialog" aria-modal="true" aria-labelledby="editor-title" tabindex="-1" @keydown="onEditorKeydown">
           <div class="flex items-center justify-between border-b border-border px-4 py-3 sm:px-6 sm:py-5">
             <div>
               <p class="text-[10px] font-extrabold uppercase tracking-[.18em] text-muted-foreground">提醒详情</p>
-              <h2 class="mt-0.5 text-base font-extrabold sm:mt-1 sm:text-lg">{{ editing.id ? '编辑提醒' : '新提醒' }}</h2>
+              <h2 id="editor-title" class="mt-0.5 text-base font-extrabold sm:mt-1 sm:text-lg">{{ editing.id ? '编辑提醒' : '新提醒' }}</h2>
             </div>
             <button class="row-action !opacity-100" aria-label="关闭" @click="closeEditor"><svg viewBox="0 0 24 24" class="h-5 w-5" fill="none" stroke="currentColor"><path d="m6 6 12 12M18 6 6 18" stroke-width="2" stroke-linecap="round"/></svg></button>
           </div>
@@ -203,7 +230,7 @@
               <div class="grid grid-cols-2 gap-3">
                 <div class="editor-field relative">
                   <span>日期时间</span>
-                  <button ref="editingDateAnchor" type="button" class="mt-1.5 flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-sm font-medium sm:mt-2 sm:rounded-2xl sm:px-4 sm:py-3" :class="editingDateOpen ? 'border-brand-500/45 ring-4 ring-brand-500/10' : 'border-border'" @click="editingDateOpen = !editingDateOpen">
+                  <button ref="editingDateAnchor" type="button" class="mt-1.5 flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-base font-medium sm:mt-2 sm:rounded-2xl sm:px-4 sm:py-3 sm:text-sm" :class="editingDateOpen ? 'border-brand-500/45 ring-4 ring-brand-500/10' : 'border-border'" @click="editingDateOpen = !editingDateOpen">
                     <span :class="{ 'text-muted-foreground/55': !editing.due_at }">{{ editing.due_at ? formatFullDue(editing.due_at) : '选择日期' }}</span>
                     <svg viewBox="0 0 24 24" class="h-4 w-4 text-muted-foreground" fill="none" stroke="currentColor"><rect x="3" y="5" width="18" height="16" rx="2" stroke-width="1.8"/><path d="M8 3v4m8-4v4M3 10h18" stroke-width="1.8" stroke-linecap="round"/></svg>
                   </button>
@@ -250,6 +277,24 @@
                     @update:count-value="editing.repeat_notify_count = $event"
                   />
                 </div>
+                <div class="editor-field col-span-2">
+                  <span>提前提醒</span>
+                  <AdvanceNotifySelect
+                    class="mt-1.5"
+                    :model-value="editing.advance_notify_minutes ?? 0"
+                    :count-value="editing.advance_notify_count ?? 0"
+                    :disabled="!editing.due_at"
+                    @update:model-value="editing.advance_notify_minutes = $event"
+                    @update:count-value="editing.advance_notify_count = $event"
+                  />
+                </div>
+                <label class="col-span-2 flex min-h-10 cursor-pointer items-start gap-2 rounded-xl border border-border/70 bg-surface/70 p-2.5 text-[11px] font-medium text-foreground">
+                  <input v-model="editing.workdays_only" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-blue-600" />
+                  <span class="min-w-0">
+                    <strong class="block text-xs font-bold">仅工作日提醒</strong>
+                    <small class="mt-0.5 block text-[10px] font-normal leading-4 text-muted-foreground">仅周一至周五，不含法定节假日和调休；周末到期顺延到下一工作日。</small>
+                  </span>
+                </label>
                 <p class="col-span-2 mt-1 text-[10px] leading-4 text-muted-foreground">“循环频率”可设置每几天 / 几周 / 几月 / 几年重复一次，并限定总共提醒几次；“过期提醒频率”在到点未完成时按所选间隔重复通知，可限定最多催办几次，点击完成后停止。</p>
                 <p v-if="editing.calendar === 'lunar'" class="col-span-2 -mt-3 text-[10px] leading-4 text-muted-foreground">“按农历循环”按所选日期对应的农历月/日重复，适合农历生日等纪念日期；腊月三十遇小年自动改为除夕当天，闰月日期遇无闰月年份自动用对应平月。</p>
               </div>
@@ -270,9 +315,14 @@
                       {{ binding.target_masked }}
                     </button>
                   </div>
-                  <p class="mt-2 text-[10px] leading-4 text-muted-foreground">选择“全部接收邮箱”时不指定具体邮箱；所选邮箱被删除后会自动改发全部已启用的邮箱。</p>
+                  <p class="mt-2 text-[10px] leading-4 text-muted-foreground">选择“全部接收邮箱”时不指定具体邮箱；所选邮箱失效后发送会失败并提示重新选择，不会自动扩大到其他邮箱。</p>
                 </div>
               </div>
+              <NotificationTemplateSelect
+                :model-value="editing.template_id ?? 'default'"
+                :reminder="editing"
+                @update:model-value="editing.template_id = $event"
+              />
             </div>
             <div class="flex items-center gap-3 border-t border-border bg-surface/80 p-3.5 backdrop-blur sm:p-5">
               <button type="button" class="btn-secondary flex-1" @click="closeEditor">取消</button>
@@ -299,11 +349,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import Toast from '../components/Toast.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import LunarDatePicker from '../components/LunarDatePicker.vue'
+import AdvanceNotifySelect from '../components/AdvanceNotifySelect.vue'
+import NotificationTemplateSelect from '../components/NotificationTemplateSelect.vue'
 import RepeatNotifySelect from '../components/RepeatNotifySelect.vue'
 import RepeatRuleSelect from '../components/RepeatRuleSelect.vue'
 import ReminderTimeline from '../components/ReminderTimeline.vue'
@@ -326,6 +378,8 @@ const quickFocused = ref(false)
 const quickExpanded = ref(false)
 const preset = ref('')
 const editorOpen = ref(false)
+const editorPanel = ref<HTMLElement | null>(null)
+let editorPreviousFocus: HTMLElement | null = null
 const clockNow = ref(Date.now())
 const toast = reactive<{ message: string; type: 'success' | 'error' }>({ message: '', type: 'success' })
 
@@ -333,6 +387,7 @@ const blankInput = (): SaveReminderInput => ({
   title: '', notes: '', list_id: 0, priority: 0, due_at: null,
   all_day: false, daily_notify_time: '', repeat_rule: 'none', calendar: 'solar',
   repeat_interval: 1, repeat_count: 0, repeat_notify_minutes: 0, repeat_notify_count: 0,
+  advance_notify_minutes: 0, advance_notify_count: 0, workdays_only: false, template_id: 'default',
   channels: ['inapp'],
 })
 const quick = reactive<SaveReminderInput>(blankInput())
@@ -372,6 +427,19 @@ const quickDatePicked = computed({
 const editingDatePicked = computed({
   get: () => (editing.due_at ? new Date(editing.due_at) : null),
   set: value => { editing.due_at = value ? toLocalIso(value) : null },
+})
+
+watch(() => quick.due_at, dueAt => {
+  if (!dueAt) {
+    quick.advance_notify_minutes = 0
+    quick.advance_notify_count = 0
+  }
+})
+watch(() => editing.due_at, dueAt => {
+  if (!dueAt) {
+    editing.advance_notify_minutes = 0
+    editing.advance_notify_count = 0
+  }
 })
 
 // toLocalIso 序列化为带本地时区偏移的 RFC3339 串（后端 time.Time 只认
@@ -440,7 +508,14 @@ async function submitQuick() {
     // 设了「每日通知时刻」的无日期提醒每天都会提醒，属于「今天」该做的事，
     // 不需要像纯待办那样把用户带去「全部」视图。
     const undated = !quick.due_at && !quick.daily_notify_time
-    await createReminder({ ...quick, title: quick.title.trim() })
+    await createReminder({
+      ...quick,
+      title: quick.title.trim(),
+      advance_notify_minutes: quick.advance_notify_minutes ?? 0,
+      advance_notify_count: (quick.advance_notify_minutes ?? 0) > 0 ? Math.max(1, quick.advance_notify_count ?? 1) : 0,
+      workdays_only: quick.workdays_only ?? false,
+      template_id: quick.template_id || 'default',
+    })
     quickChannelsTouched = false
     Object.assign(quick, blankInput(), { list_id: selectedListID.value || lists.value.find(x => x.is_default)?.id || lists.value[0]?.id || 0 })
     preset.value = ''
@@ -521,6 +596,10 @@ function editItem(item: ReminderItem) {
     repeat_rule: item.repeat_rule, calendar: item.calendar || 'solar',
     repeat_notify_minutes: item.repeat_notify_minutes || 0,
     repeat_notify_count: item.repeat_notify_count || 0,
+    advance_notify_minutes: item.advance_notify_minutes ?? 0,
+    advance_notify_count: item.advance_notify_count ?? ((item.advance_notify_minutes ?? 0) > 0 ? 1 : 0),
+    workdays_only: item.workdays_only ?? false,
+    template_id: item.template_id ?? 'default',
     repeat_interval: item.repeat_interval || 1,
     repeat_count: item.repeat_count || 0,
     channels: [...(item.channels || [])], version: item.version,
@@ -530,12 +609,51 @@ function editItem(item: ReminderItem) {
   editorOpen.value = true
 }
 function closeEditor() { editorOpen.value = false }
+
+watch(editorOpen, async open => {
+  if (open) {
+    editorPreviousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    await nextTick()
+    editorPanel.value?.querySelector<HTMLInputElement>('input, textarea, select, button')?.focus()
+  } else {
+    editorPreviousFocus?.focus()
+  }
+})
+
+function onEditorKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeEditor()
+    return
+  }
+  if (event.key !== 'Tab' || !editorPanel.value) return
+  const focusable = Array.from(editorPanel.value.querySelectorAll<HTMLElement>(
+    'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )).filter(element => element.offsetParent !== null)
+  if (!focusable.length) return
+  const first = focusable[0]
+  const last = focusable[focusable.length - 1]
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault()
+    first.focus()
+  }
+}
 async function saveEditor() {
   if (!editing.id || !editing.title?.trim()) return
   saving.value = true
   try {
     // repeat_done 是服务端维护的进度字段，只读，提交前剔除。
-    const { id, repeat_done: _done, ...payload } = editing
+    const { id, repeat_done: _done, ...rest } = editing
+    const payload = {
+      ...rest,
+      advance_notify_minutes: editing.advance_notify_minutes ?? 0,
+      advance_notify_count: (editing.advance_notify_minutes ?? 0) > 0 ? Math.max(1, editing.advance_notify_count ?? 1) : 0,
+      workdays_only: editing.workdays_only ?? false,
+      template_id: editing.template_id || 'default',
+    }
     await updateReminder(id, payload)
     editorOpen.value = false
     await loadItems()
@@ -548,7 +666,7 @@ async function saveEditor() {
 async function toggleComplete(item: ReminderItem) {
   try {
     if (item.completed_at) await restoreReminder(item.id)
-    else await completeReminder(item.id)
+    else await completeReminder(item.id, item.version)
     await loadItems()
     changed()
     showToast(item.completed_at ? '已恢复提醒' : item.repeat_rule !== 'none' ? '已完成，下一次提醒已安排' : '做得好，已完成')
@@ -611,7 +729,7 @@ function formatDue(value: string | null | undefined) {
   const day = sameDay ? '今天' : d.toDateString() === tomorrow.toDateString() ? '明天' : new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(d)
   return `${day} ${d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })}`
 }
-function channelName(ch: ReminderChannel) { return ({ inapp: '站内', email: '邮件', sms: '短信', feishu: '飞书', qq: 'QQ', dingtalk: '钉钉', wechat: '微信' } as Record<string, string>)[ch] || ch }
+function channelName(ch: ReminderChannel) { return ({ inapp: '站内', email: '邮件', sms: '短信', feishu: '飞书', qq: 'QQ', dingtalk: '钉钉', wechat: '微信', bark: 'Bark' } as Record<string, string>)[ch] || ch }
 function ruleLabel(rule: string) { return ({ daily: '每天', weekly: '每周', monthly: '每月', yearly: '每年' } as Record<string, string>)[rule] || '循环' }
 // 列表徽标要把「每 3 天」「共 5 次」这类扩展设置直接读出来，否则用户看不到
 // 自己设的间隔与次数，只能点进编辑面板核对。
@@ -663,13 +781,13 @@ function onShortcut(e: KeyboardEvent) {
 
 <style scoped>
 .search-box { @apply flex h-10 w-full items-center gap-2 rounded-2xl border border-border/80 bg-surface/80 px-3 text-muted-foreground shadow-sm backdrop-blur transition focus-within:border-brand-500/40 focus-within:ring-4 focus-within:ring-brand-500/10 sm:h-11 sm:w-64; }
-.search-box input { @apply min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground/65; }
+.search-box input { @apply min-w-0 flex-1 bg-transparent text-base text-foreground outline-none placeholder:text-muted-foreground/65 sm:text-sm; }
 .quick-card { @apply relative overflow-hidden rounded-[24px] border border-border/70 bg-surface/90 p-3 shadow-[0_20px_50px_-30px_rgba(15,23,42,.35)] backdrop-blur-xl transition-all sm:p-5; }
 .quick-card::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 3px; background: linear-gradient(#3b82f6, #6366f1); opacity: .75; }
 .quick-chip { @apply inline-flex h-7 items-center gap-1.5 rounded-lg border border-border/70 bg-surface px-2.5 text-[11px] font-semibold text-muted-foreground transition hover:border-brand-500/30 hover:text-brand-600 disabled:opacity-40 sm:h-8 sm:rounded-xl sm:px-3 sm:text-xs; }
 .quick-chip.active { @apply border-brand-500/25 bg-brand-500/10 text-brand-600 dark:text-brand-300; }
 .field-label { @apply block text-[11px] font-bold text-muted-foreground; }
-.compact-input { @apply mt-1.5 h-9 w-full rounded-xl border border-border bg-surface px-3 text-xs font-medium text-foreground outline-none focus:border-brand-500/50; }
+.compact-input { @apply mt-1.5 h-9 w-full rounded-xl border border-border bg-surface px-3 text-base font-medium text-foreground outline-none focus:border-brand-500/50 sm:text-sm; }
 .channel-pill { @apply rounded-xl border border-border bg-surface px-3 py-1.5 text-xs font-semibold text-muted-foreground transition disabled:cursor-not-allowed disabled:opacity-35; }
 .channel-pill.selected { @apply border-brand-500/30 bg-brand-500/10 text-brand-600 dark:text-brand-300; }
 .reminder-row { @apply relative flex min-h-0 items-center gap-2.5 overflow-hidden rounded-2xl border border-border/65 bg-surface/85 px-3 py-2.5 shadow-[0_6px_24px_-20px_rgba(15,23,42,.5)] backdrop-blur transition-all hover:-translate-y-0.5 hover:border-brand-500/20 hover:shadow-[0_16px_36px_-26px_rgba(15,23,42,.65)] sm:gap-3 sm:px-4 sm:py-3.5; content-visibility: auto; contain-intrinsic-size: 64px; }
@@ -681,7 +799,7 @@ function onShortcut(e: KeyboardEvent) {
 .reminder-completed .complete-button { @apply border-emerald-500 bg-emerald-500; }
 .priority-mark { @apply text-[11px] font-black tracking-[-.12em]; }
 .priority-1 { @apply text-blue-500; }.priority-2 { @apply text-amber-500; }.priority-3 { @apply text-rose-500; }
-.tiny-badge { @apply shrink-0 whitespace-nowrap rounded-md bg-violet-500/10 px-1.5 py-0.5 text-[9px] font-extrabold text-violet-500; }
+.tiny-badge { @apply shrink-0 whitespace-nowrap rounded-md bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-extrabold text-violet-500; }
 .row-actions { @apply flex shrink-0 items-center gap-1 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100; }
 .row-action { @apply flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-muted hover:text-foreground; }
 .empty-state { @apply mt-4 flex min-h-[230px] flex-col items-center justify-center rounded-[28px] border border-dashed border-border bg-surface/35 px-6 text-center sm:min-h-[280px]; }
@@ -691,7 +809,7 @@ function onShortcut(e: KeyboardEvent) {
 .empty-dot { @apply absolute h-2.5 w-2.5 rounded-full; }.dot-one { @apply left-0 top-5 bg-amber-400; }.dot-two { @apply right-1 top-1 bg-violet-400; }.dot-three { @apply bottom-0 right-6 bg-emerald-400; }
 .editor-panel { @apply relative z-10 flex h-full w-full max-w-[510px] flex-col border-l border-border bg-background/95 shadow-2xl backdrop-blur-2xl; }
 .editor-field { @apply block text-xs font-bold text-muted-foreground; }
-.editor-field input, .editor-field textarea, .editor-field select { @apply mt-1.5 w-full rounded-xl border border-border bg-surface px-3 py-2 text-sm font-medium text-foreground outline-none transition placeholder:text-muted-foreground/55 focus:border-brand-500/45 focus:ring-4 focus:ring-brand-500/10 sm:mt-2 sm:rounded-2xl sm:px-4 sm:py-3; }
+.editor-field input, .editor-field textarea, .editor-field select { @apply mt-1.5 w-full rounded-xl border border-border bg-surface px-3 py-2 text-base font-medium text-foreground outline-none transition placeholder:text-muted-foreground/55 focus:border-brand-500/45 focus:ring-4 focus:ring-brand-500/10 sm:mt-2 sm:rounded-2xl sm:px-4 sm:py-3 sm:text-sm; }
 .editor-field textarea { @apply resize-none leading-6; }
 .channel-option { @apply flex items-center gap-3 rounded-2xl border border-border bg-surface p-2.5 text-muted-foreground transition disabled:opacity-35 sm:p-3; }
 .channel-option.selected { @apply border-brand-500/30 bg-brand-500/10 text-brand-600 dark:text-brand-300; }

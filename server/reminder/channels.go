@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/mail"
 	"net/smtp"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type deliveryError struct {
@@ -368,6 +370,7 @@ func channelStatuses(db *gorm.DB, userID uint) []ChannelStatus {
 		{Channel: ChannelQQ, Label: "QQ 机器人", Configured: qqConfigured(db), Description: "通过 QQ 机器人主动单聊提醒"},
 		{Channel: ChannelDingTalk, Label: "钉钉群机器人", Configured: true, Description: "个人群自定义机器人，无需创建钉钉应用"},
 		{Channel: ChannelWeChat, Label: "微信通知（企业微信机器人）", Configured: true, Description: "群机器人 Webhook，消息可同步到微信"},
+		{Channel: ChannelBark, Label: "Bark 推送（iOS）", Configured: true, Description: "Bark App 手机推送，适合 iPhone / iPad，支持官方服务与自部署 bark-server"},
 	}
 	for i := range defs {
 		if defs[i].Channel == ChannelQQ {
@@ -430,6 +433,8 @@ func normalizeTarget(channel, raw string) (string, error) {
 		return normalizeDingTalkWebhook(target)
 	case ChannelWeChat:
 		return normalizeWeChatWebhook(target)
+	case ChannelBark:
+		return normalizeBarkTarget(target)
 	default:
 		return "", errors.New("不支持的通知渠道")
 	}
@@ -457,6 +462,8 @@ func maskTarget(channel, target string) string {
 		return "钉钉机器人 Webhook（已加密）"
 	case ChannelWeChat:
 		return "企业微信群机器人 Webhook（已加密）"
+	case ChannelBark:
+		return "Bark 设备密钥（已加密）"
 	default:
 		if len(target) > 10 {
 			return target[:5] + "…" + target[len(target)-4:]
@@ -511,6 +518,145 @@ func normalizeWeChatWebhook(raw string) (string, error) {
 	endpoint.Host = "qyapi.weixin.qq.com"
 	endpoint.RawQuery = url.Values{"key": []string{keys[0]}}.Encode()
 	return endpoint.String(), nil
+}
+
+var barkKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{4,128}$`)
+
+// barkMetadataHosts 封掉云厂商元数据地址。自部署 Bark 需要允许用户填写自己的
+// 服务器（常见于家里的 NAS 或局域网 http 地址），但不能让渠道绑定变成读取
+// 云主机元数据的入口。
+var barkMetadataHosts = map[string]bool{
+	"169.254.169.254":          true,
+	"100.100.100.200":          true,
+	"metadata.google.internal": true,
+	"metadata":                 true,
+	"fd00:ec2::254":            true,
+}
+
+// barkHostBlocked 拒绝云元数据主机、链路本地地址（169.254.0.0/16、fe80::/10）、
+// 未指定地址与组播地址。家里的 NAS / 局域网私有地址（192.168/10/172.16、127.0.0.1）
+// 仍然放行，自部署 bark-server 常见于这些位置。
+func barkHostBlocked(hostname string) bool {
+	if hostname == "" || barkMetadataHosts[hostname] {
+		return true
+	}
+	ip := net.ParseIP(hostname)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast()
+}
+
+// normalizeBarkTarget accepts:
+//   - a bare device key -> the official https://api.day.app/<key>
+//   - the full push address shown in the Bark App, either the official server
+//     (https://api.day.app/<key>) or a self-hosted bark-server
+//     (https://bark.example.com/<key>, http://nas.local:8080/bark/<key>)
+//
+// 自部署 Bark 是粉丝明确提的场景，所以允许自定义主机（包括局域网 http）；
+// 仍然要求 http/https、拒绝 userinfo / 查询串 / 锚点，把最后一段路径固定为
+// 设备密钥，并拦截云元数据地址，避免变成任意出站能力。
+func normalizeBarkTarget(raw string) (string, error) {
+	value := strings.TrimSpace(raw)
+	if !strings.HasPrefix(strings.ToLower(value), "http://") && !strings.HasPrefix(strings.ToLower(value), "https://") {
+		if !barkKeyPattern.MatchString(value) {
+			return "", errors.New("请输入有效的 Bark 设备密钥（在 Bark App 首页复制）")
+		}
+		return "https://api.day.app/" + value, nil
+	}
+	base, key, err := barkBaseAndKey(value)
+	if err != nil {
+		return "", err
+	}
+	return base + "/" + key, nil
+}
+
+// barkBaseAndKey splits a Bark push address into the server base
+// (scheme://host[:port][/prefix]) and the device key (last path segment).
+func barkBaseAndKey(raw string) (string, string, error) {
+	endpoint, err := url.ParseRequestURI(strings.TrimSpace(raw))
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
+		endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return "", "", errors.New("请输入 Bark App 里的推送地址（如 https://api.day.app/xxxxxxxx 或 https://你的域名/xxxxxxxx）")
+	}
+	hostname := strings.ToLower(strings.TrimSuffix(endpoint.Hostname(), "."))
+	if barkHostBlocked(hostname) {
+		return "", "", errors.New("不支持该 Bark 服务器地址")
+	}
+	segments := make([]string, 0, 4)
+	for _, seg := range strings.Split(strings.Trim(endpoint.Path, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			return "", "", errors.New("Bark 推送地址无效")
+		}
+		segments = append(segments, seg)
+	}
+	if len(segments) == 0 {
+		return "", "", errors.New("Bark 推送地址里缺少设备密钥")
+	}
+	// 官方 Bark 首页复制出来的地址可能连带「标题 / 正文」示例段
+	// （https://api.day.app/<key>/标题/内容），密钥固定在第一段；
+	// 自部署地址通常只有「[路径前缀]/<key>」，密钥取最后一段。
+	var key string
+	if hostname == "api.day.app" {
+		key = segments[0]
+		segments = segments[:1]
+	} else {
+		key = segments[len(segments)-1]
+	}
+	if !barkKeyPattern.MatchString(key) {
+		return "", "", errors.New("请输入有效的 Bark 设备密钥（在 Bark App 首页复制）")
+	}
+	host := hostname
+	if port := endpoint.Port(); port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	canonical := (&url.URL{Scheme: endpoint.Scheme, Host: host, Path: "/" + strings.Join(segments, "/")}).String()
+	return strings.TrimSuffix(canonical, "/"+key), key, nil
+}
+
+// sendBark posts a push request to the Bark server configured in the target
+// (official api.day.app or a self-hosted bark-server). Title carries the brand
+// prefix; body is the same channel-rendered text used by other bots.
+func sendBark(ctx context.Context, db *gorm.DB, target string, item Reminder) (sendResult, error) {
+	base, key, err := barkBaseAndKey(target)
+	if err != nil || key == "" {
+		return sendResult{}, &deliveryError{Code: "BARK_SEND_FAILED", Message: "Bark 推送地址无效，请重新绑定", Permanent: true}
+	}
+	title := "【" + notificationBrand(db) + "】提醒"
+	body := limitRobotMessage("⏰ "+item.Title+"\n", item, ChannelBark)
+	var result struct {
+		Code    *int   `json:"code"`
+		Message string `json:"message"`
+	}
+	payload := map[string]interface{}{
+		"device_key": key,
+		"title":      title,
+		"body":       body,
+		"group":      notificationBrand(db),
+	}
+	if err := postJSON(ctx, base+"/push", "", payload, &result); err != nil {
+		return sendResult{}, doNotRetryExternalSend(err)
+	}
+	if result.Code == nil || *result.Code != 200 {
+		code := "未知"
+		if result.Code != nil {
+			code = strconv.Itoa(*result.Code)
+		}
+		msg := strings.TrimSpace(result.Message)
+		if msg == "" {
+			msg = "未知错误"
+		}
+		return sendResult{}, &deliveryError{Code: "BARK_SEND_FAILED", Message: "Bark 推送失败：" + msg + "（状态码：" + code + "）", Permanent: true}
+	}
+	// Bark 不回传消息 ID；不能把设备密钥当作 external_message_id 落库或回给前端，
+	// 否则「密钥仅加密保存、不在页面/日志出现」的承诺会被投递记录打破。
+	return sendResult{}, nil
 }
 
 func encryptionKey(db *gorm.DB) ([]byte, error) {
@@ -582,11 +728,27 @@ func stringValue(value []byte, err error) (string, error) {
 // delivers to every active binding.
 func sendChannel(ctx context.Context, db *gorm.DB, channel string, userID uint, item Reminder, idempotencyKey string, targetIDs []uint) (sendResult, error) {
 	if channel == ChannelInApp {
-		n := Notification{UserID: userID, Type: "reminder_due", Title: item.Title, Body: notificationBody(item)}
+		n := Notification{UserID: userID, Type: "reminder_due", Title: item.Title, Body: renderNotificationForChannel(item, ChannelInApp)}
 		if item.ID > 0 {
 			n.ReminderID = &item.ID
 		}
-		if err := db.Create(&n).Error; err != nil {
+		if item.JobID > 0 {
+			n.DeliveryJobID = &item.JobID
+		}
+		var err error
+		if item.JobID > 0 {
+			result := db.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "delivery_job_id"}}, DoNothing: true}).Create(&n)
+			err = result.Error
+			if err == nil && result.RowsAffected == 0 {
+				var existing Notification
+				if findErr := db.Where("delivery_job_id = ?", item.JobID).First(&existing).Error; findErr == nil {
+					return sendResult{ExternalID: strconv.FormatUint(uint64(existing.ID), 10)}, nil
+				}
+			}
+		} else {
+			err = db.Create(&n).Error
+		}
+		if err != nil {
 			return sendResult{}, &deliveryError{Code: "INAPP_WRITE_FAILED", Message: "写入站内通知失败"}
 		}
 		publishNotification(n)
@@ -610,12 +772,16 @@ func sendChannel(ctx context.Context, db *gorm.DB, channel string, userID uint, 
 	case ChannelEmail:
 		recipients, err := activeEmailRecipients(db, userID, targetIDs)
 		if err != nil {
+			var classified *deliveryError
+			if errors.As(err, &classified) {
+				return sendResult{}, classified
+			}
 			return sendResult{}, &deliveryError{Code: "TARGET_DECRYPT_FAILED", Message: "读取渠道绑定信息失败", Permanent: true}
 		}
 		if len(recipients) == 0 {
 			return sendResult{}, &deliveryError{Code: "CHANNEL_NOT_BOUND", Message: "该通知渠道尚未绑定或已停用", Permanent: true}
 		}
-		return sendEmail(db, recipients, item)
+		return sendEmail(ctx, db, recipients, item)
 	case ChannelSMS:
 		return sendSMSWebhook(ctx, db, target, item, idempotencyKey)
 	case ChannelFeishu:
@@ -626,6 +792,8 @@ func sendChannel(ctx context.Context, db *gorm.DB, channel string, userID uint, 
 		return sendDingTalk(ctx, db, target, item)
 	case ChannelWeChat:
 		return sendWeChat(ctx, db, target, item)
+	case ChannelBark:
+		return sendBark(ctx, db, target, item)
 	default:
 		return sendResult{}, &deliveryError{Code: "CHANNEL_UNSUPPORTED", Message: "不支持的通知渠道", Permanent: true}
 	}
@@ -671,21 +839,14 @@ func qqConfigured(db *gorm.DB) bool {
 }
 
 // activeEmailRecipients decrypts the active email bindings this send should
-// reach. When a per-reminder selection no longer matches any binding (the
-// mailbox was unbound or disabled meanwhile), the reminder falls back to all
-// active bindings instead of silently failing. The addresses receive the
-// message in one SMTP transaction, matching the delivery model of one
-// delivery job per reminder and channel.
+// reach. 显式选择的邮箱失效时必须 fail closed，绝不能扩大收件人范围。
 func activeEmailRecipients(db *gorm.DB, userID uint, targetIDs []uint) ([]string, error) {
 	bindings, err := activeEmailBindings(db, userID, targetIDs)
 	if err != nil {
 		return nil, err
 	}
 	if len(bindings) == 0 && len(targetIDs) > 0 {
-		bindings, err = activeEmailBindings(db, userID, nil)
-		if err != nil {
-			return nil, err
-		}
+		return nil, &deliveryError{Code: "CHANNEL_NOT_BOUND", Message: "所选邮件地址已失效，请重新选择通知邮箱", Permanent: true}
 	}
 	recipients := make([]string, 0, len(bindings))
 	for _, binding := range bindings {
@@ -708,7 +869,7 @@ func activeEmailBindings(db *gorm.DB, userID uint, targetIDs []uint) ([]ChannelB
 	return bindings, err
 }
 
-func sendEmail(db *gorm.DB, recipients []string, item Reminder) (sendResult, error) {
+func sendEmail(ctx context.Context, db *gorm.DB, recipients []string, item Reminder) (sendResult, error) {
 	values, err := providerSettings(db, ChannelEmail)
 	if err != nil || values["host"] == "" || values["from_address"] == "" {
 		return sendResult{}, &deliveryError{Code: "PROVIDER_CONFIG_INVALID", Message: "邮件服务尚未配置", Permanent: true}
@@ -724,10 +885,7 @@ func sendEmail(db *gorm.DB, recipients []string, item Reminder) (sendResult, err
 		name = "提醒事项"
 	}
 	subject := "提醒：" + item.Title
-	body := notificationBody(item)
-	if item.Notes != "" {
-		body += "\r\n\r\n" + item.Notes
-	}
+	body := renderFinalChannelBody(item, ChannelEmail)
 	message := []byte("From: " + name + " <" + from + ">\r\n" +
 		"To: " + strings.Join(recipients, ", ") + "\r\n" +
 		"Subject: =?UTF-8?B?" + base64.StdEncoding.EncodeToString([]byte(subject)) + "?=\r\n" +
@@ -736,7 +894,7 @@ func sendEmail(db *gorm.DB, recipients []string, item Reminder) (sendResult, err
 	if user := values["username"]; user != "" {
 		auth = smtp.PlainAuth("", user, values["password"], host)
 	}
-	if err := sendSMTP(host, port, auth, from, recipients, message); err != nil {
+	if err := sendSMTP(ctx, host, port, auth, from, recipients, message); err != nil {
 		return sendResult{}, &deliveryError{Code: "SMTP_SEND_FAILED", Message: smtpErrorMessage(host, err)}
 	}
 	return sendResult{}, nil
@@ -754,21 +912,40 @@ func smtpErrorMessage(host string, err error) string {
 }
 
 // Most Chinese mailbox providers use either STARTTLS on 587 or implicit TLS
-// on 465. net/smtp's SendMail covers the former only, so support both here.
-func sendSMTP(host, port string, auth smtp.Auth, from string, recipients []string, message []byte) error {
-	if port != "465" {
-		return smtp.SendMail(host+":"+port, auth, from, recipients, message)
-	}
-	conn, err := tls.Dial("tcp", host+":"+port, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+// on 465. Dial/read/write all honour the caller deadline so a stuck SMTP server
+// cannot block the dispatcher forever.
+func sendSMTP(ctx context.Context, host, port string, auth smtp.Auth, from string, recipients []string, message []byte) error {
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	deadline := time.Now().Add(15 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	_ = conn.SetDeadline(deadline)
+
+	if port == "465" {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		conn = tlsConn
+	}
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		return err
 	}
 	defer client.Quit()
+	if port != "465" {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			if err := client.StartTLS(&tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err != nil {
+				return err
+			}
+		}
+	}
 	if auth != nil {
 		if err := client.Auth(auth); err != nil {
 			return err
@@ -802,6 +979,9 @@ func sendSMSWebhook(ctx context.Context, db *gorm.DB, target string, item Remind
 	payload := map[string]interface{}{
 		"phone": target, "title": truncateRunes(item.Title, 32),
 		"due_at": item.DueAt, "idempotency_key": key,
+		// 新增字段向后兼容：旧 webhook 忽略未知字段，新 webhook 可直接展示模板正文。
+		"body":        renderNotificationForChannel(item, ChannelSMS),
+		"template_id": effectiveTemplateID(item.TemplateID, ChannelSMS),
 	}
 	var out struct {
 		ID string `json:"id"`
@@ -1041,33 +1221,30 @@ func notificationBrand(db *gorm.DB) string {
 }
 
 func robotNotificationText(db *gorm.DB, item Reminder) string {
-	text := "【" + notificationBrand(db) + "】\n⏰ " + item.Title + "\n" + notificationBody(item)
-	if item.Notes != "" {
-		text += "\n" + item.Notes
-	}
-	return text
+	return limitRobotMessage("【"+notificationBrand(db)+"】\n⏰ "+item.Title+"\n", item, ChannelQQ)
 }
 
 // DingTalk custom robots can use a simple keyword safety rule. Every message
 // deliberately includes “提醒”, allowing a user to set that exact keyword
 // without managing a signing secret.
 func dingTalkNotificationText(db *gorm.DB, item Reminder) string {
-	text := "【" + notificationBrand(db) + "】\n⏰ 提醒：" + item.Title + "\n" + notificationBody(item)
-	if item.Notes != "" {
-		text += "\n" + item.Notes
-	}
-	return text
+	return limitRobotMessage("【"+notificationBrand(db)+"】\n⏰ 提醒："+item.Title+"\n", item, ChannelDingTalk)
 }
 
 // weChatNotificationText is the plain-text body of one WeChat Work robot
 // message. The brand prefix keeps messages recognisable inside a shared group;
 // no markdown is used because the WeChat plugin renders it as literal text.
 func weChatNotificationText(db *gorm.DB, item Reminder) string {
-	text := "【" + notificationBrand(db) + "】\n⏰ 提醒：" + item.Title + "\n" + notificationBody(item)
-	if item.Notes != "" {
-		text += "\n" + item.Notes
+	return limitRobotMessage("【"+notificationBrand(db)+"】\n⏰ 提醒："+item.Title+"\n", item, ChannelWeChat)
+}
+
+func limitRobotMessage(prefix string, item Reminder, channel string) string {
+	const maxBytes = 2048
+	remaining := maxBytes - len(prefix)
+	if remaining < 0 {
+		return truncateUTF8Bytes(prefix, maxBytes)
 	}
-	return text
+	return prefix + truncateUTF8Bytes(renderFinalChannelBody(item, channel), remaining)
 }
 
 // A timeout or 5xx may occur after the robot has accepted a message. Retrying
@@ -1076,7 +1253,11 @@ func weChatNotificationText(db *gorm.DB, item Reminder) string {
 func doNotRetryExternalSend(err error) error {
 	var classified *deliveryError
 	if errors.As(err, &classified) {
-		return &deliveryError{Code: classified.Code, Message: classified.Message + "（为避免重复发送，未自动重试）", Permanent: true}
+		// 只有明确的配置/参数错误才保留原 Code；网络超时、5xx、响应解析失败
+		// 都可能发生在服务端已接收之后，统一标成 uncertain，禁止编辑后复活。
+		if classified.Code == "PROVIDER_CONFIG_INVALID" || classified.Code == "CHANNEL_NOT_BOUND" || classified.Code == "TARGET_DECRYPT_FAILED" {
+			return &deliveryError{Code: classified.Code, Message: classified.Message + "（为避免重复发送，未自动重试）", Permanent: true}
+		}
 	}
 	return &deliveryError{Code: "PROVIDER_SEND_UNCERTAIN", Message: "机器人发送结果不确定（为避免重复发送，未自动重试）", Permanent: true}
 }
@@ -1155,7 +1336,7 @@ func postJSON(ctx context.Context, endpoint, token string, payload, out interfac
 	client := &http.Client{Timeout: 12 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		return &deliveryError{Code: "PROVIDER_UNAVAILABLE", Message: "通知服务暂时不可用：" + safeError(err)}
+		return &deliveryError{Code: "PROVIDER_UNAVAILABLE", Message: "通知服务暂时不可用：" + safeNetworkError(err)}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -1185,6 +1366,20 @@ func safeError(err error) string {
 		return text[:160]
 	}
 	return text
+}
+
+// safeNetworkError 避免把 Webhook URL 的 access_token/key/userinfo 写进日志与通知。
+func safeNetworkError(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if u, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			u.User = nil
+			u.RawQuery = ""
+			u.Fragment = ""
+			return safeError(errors.New(u.Scheme + "://" + u.Host + u.Path))
+		}
+	}
+	return safeError(err)
 }
 
 func shanghai() *time.Location {

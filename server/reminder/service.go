@@ -1,8 +1,6 @@
 package reminder
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +54,13 @@ type SaveReminderInput struct {
 	// recurs on, encoded "M:D" (negative M = leap month). When empty, the
 	// anchor is derived from DueAt on save.
 	LunarAnchor string `json:"lunar_anchor"`
-	Version     uint   `json:"version"`
+	// 新字段使用指针，区分「旧客户端没传」与「显式传 0/false」。更新时 nil
+	// 保留旧值，创建时 nil 取默认，避免老客户端整对象 PUT 把新设置清掉。
+	AdvanceNotifyMinutes *int    `json:"advance_notify_minutes"`
+	AdvanceNotifyCount   *int    `json:"advance_notify_count"`
+	WorkdaysOnly         *bool   `json:"workdays_only"`
+	TemplateID           *string `json:"template_id"`
+	Version              uint    `json:"version"`
 }
 
 func ensureDefaultList(tx *gorm.DB, userID uint) (List, error) {
@@ -159,6 +163,11 @@ func validateReminderInput(in *SaveReminderInput) error {
 		in.RepeatInterval = 1
 		in.RepeatCount = 0
 	}
+	if in.DueAt == nil && in.DailyNotifyTime == "" {
+		if in.RepeatRule != "none" || in.RepeatNotifyMinutes > 0 {
+			return errors.New("循环提醒或逾期催办需要具体日期时间")
+		}
+	}
 	if len(in.Channels) == 0 {
 		in.Channels = []string{ChannelInApp}
 	}
@@ -178,6 +187,9 @@ func validateReminderInput(in *SaveReminderInput) error {
 	in.Channels = clean
 	// Per-reminder mailbox selection only applies when the email channel is
 	// selected; every other key is ignored.
+	if err := validateReminderRules(in); err != nil {
+		return err
+	}
 	if in.ChannelTargets != nil {
 		cleaned := map[string][]uint{}
 		for _, ch := range in.Channels {
@@ -207,6 +219,7 @@ func dedupeUint(values []uint) []uint {
 }
 
 func createReminder(db *gorm.DB, userID uint, in SaveReminderInput) (ReminderDTO, error) {
+	applyReminderDefaults(&in)
 	if err := validateReminderInput(&in); err != nil {
 		return ReminderDTO{}, err
 	}
@@ -222,6 +235,10 @@ func createReminder(db *gorm.DB, userID uint, in SaveReminderInput) (ReminderDTO
 		if err := assertListOwner(tx, userID, in.ListID); err != nil {
 			return err
 		}
+		if in.DueAt != nil {
+			utc := in.DueAt.UTC()
+			in.DueAt = &utc
+		}
 		created = Reminder{
 			UserID: userID, ListID: in.ListID, Title: in.Title, Notes: in.Notes,
 			Priority: in.Priority, DueAt: in.DueAt, AllDay: in.AllDay,
@@ -229,7 +246,13 @@ func createReminder(db *gorm.DB, userID uint, in SaveReminderInput) (ReminderDTO
 			RepeatRule:      in.RepeatRule, Calendar: in.Calendar, LunarAnchor: in.LunarAnchor,
 			RepeatInterval: in.RepeatInterval, RepeatCount: in.RepeatCount,
 			RepeatNotifyMinutes: in.RepeatNotifyMinutes, RepeatNotifyCount: in.RepeatNotifyCount,
+			AdvanceNotifyMinutes: *in.AdvanceNotifyMinutes, AdvanceNotifyCount: *in.AdvanceNotifyCount,
+			WorkdaysOnly: *in.WorkdaysOnly, TemplateID: normalizeTemplateID(*in.TemplateID),
 			Version: 1,
+		}
+		if created.DueAt != nil && created.Calendar != "lunar" && (created.RepeatRule == "monthly" || created.RepeatRule == "yearly") {
+			anchor := *created.DueAt
+			created.RepeatAnchorAt = &anchor
 		}
 		if err := tx.Create(&created).Error; err != nil {
 			return err
@@ -246,9 +269,6 @@ func createReminder(db *gorm.DB, userID uint, in SaveReminderInput) (ReminderDTO
 }
 
 func updateReminder(db *gorm.DB, userID, reminderID uint, in SaveReminderInput) (ReminderDTO, error) {
-	if err := validateReminderInput(&in); err != nil {
-		return ReminderDTO{}, err
-	}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var existing Reminder
 		q := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
@@ -259,11 +279,20 @@ func updateReminder(db *gorm.DB, userID, reminderID uint, in SaveReminderInput) 
 		if in.Version > 0 && existing.Version != in.Version {
 			return errVersionConflict
 		}
+		oldDue, oldRule, oldCalendar, oldInterval := existing.DueAt, existing.RepeatRule, existing.Calendar, existing.RepeatInterval
+		mergeReminderDefaults(existing, &in)
+		if err := validateReminderInput(&in); err != nil {
+			return err
+		}
 		if in.ListID == 0 {
 			in.ListID = existing.ListID
 		}
 		if err := assertListOwner(tx, userID, in.ListID); err != nil {
 			return err
+		}
+		if in.DueAt != nil {
+			utc := in.DueAt.UTC()
+			in.DueAt = &utc
 		}
 		existing.Title = in.Title
 		existing.Notes = in.Notes
@@ -277,13 +306,25 @@ func updateReminder(db *gorm.DB, userID, reminderID uint, in SaveReminderInput) 
 		existing.LunarAnchor = in.LunarAnchor
 		existing.RepeatNotifyMinutes = in.RepeatNotifyMinutes
 		existing.RepeatNotifyCount = in.RepeatNotifyCount
+		existing.AdvanceNotifyMinutes = *in.AdvanceNotifyMinutes
+		existing.AdvanceNotifyCount = *in.AdvanceNotifyCount
+		existing.WorkdaysOnly = *in.WorkdaysOnly
+		existing.TemplateID = normalizeTemplateID(*in.TemplateID)
 		// 循环规则或间隔被改动等于换了一条系列：已完成的次数清零重新计数，
 		// 否则「每 3 天 × 5 次」改成「每天 × 2 次」会立刻被判成已用完。
-		if existing.RepeatRule != in.RepeatRule || existing.RepeatInterval != in.RepeatInterval {
+		if oldRule != existing.RepeatRule || oldInterval != existing.RepeatInterval || oldCalendar != existing.Calendar {
 			existing.RepeatDone = 0
 		}
 		existing.RepeatInterval = in.RepeatInterval
 		existing.RepeatCount = in.RepeatCount
+		if existing.DueAt != nil && existing.Calendar != "lunar" && (existing.RepeatRule == "monthly" || existing.RepeatRule == "yearly") {
+			if existing.RepeatAnchorAt == nil || oldDue == nil || !sameInstant(*oldDue, *existing.DueAt) || oldRule != existing.RepeatRule || oldCalendar != existing.Calendar || oldInterval != existing.RepeatInterval {
+				anchor := *existing.DueAt
+				existing.RepeatAnchorAt = &anchor
+			}
+		} else {
+			existing.RepeatAnchorAt = nil
+		}
 		existing.SnoozedUntil = nil
 		existing.Version++
 		if err := tx.Save(&existing).Error; err != nil {
@@ -354,44 +395,65 @@ func ownedEmailBindingIDs(tx *gorm.DB, userID uint, wanted []uint) ([]uint, erro
 }
 
 func rebuildJobs(tx *gorm.DB, reminder Reminder, channels []string) error {
-	if err := tx.Model(&DeliveryJob{}).
-		Where("reminder_id = ? AND user_id = ? AND status IN ?", reminder.ID, reminder.UserID, []string{"pending", "retry"}).
-		Update("status", "cancelled").Error; err != nil {
+	return rebuildJobsWithOptions(tx, reminder, channels, true)
+}
+
+// rebuildJobsPreservingSnooze 用于一条稍后任务成功后的补排：保留其他渠道仍在
+// 处理中的稍后任务，只取消旧的提前/到期/逾期任务。
+func rebuildJobsPreservingSnooze(tx *gorm.DB, reminder Reminder, channels []string) error {
+	return rebuildJobsWithOptions(tx, reminder, channels, false)
+}
+
+func rebuildJobsWithOptions(tx *gorm.DB, reminder Reminder, channels []string, cancelSnooze bool) error {
+	query := tx.Model(&DeliveryJob{}).
+		Where("reminder_id = ? AND user_id = ? AND status IN ?", reminder.ID, reminder.UserID, []string{"pending", "retry"})
+	if !cancelSnooze {
+		query = query.Where("kind != ?", "snooze")
+	}
+	if err := query.Update("status", "cancelled").Error; err != nil {
 		return err
 	}
-	if reminder.DueAt == nil || reminder.CompletedAt != nil {
-		// 没有具体日期但有「每日通知时刻」的提醒照样要排任务：每天那个时刻
-		// 发一次，直到完成或清空该时刻（完成时 CompletedAt 非空，这里不再排）。
-		if reminder.CompletedAt != nil || reminder.DueAt != nil || reminder.DailyNotifyTime == "" {
+	if reminder.CompletedAt != nil {
+		return nil
+	}
+	if reminder.DueAt == nil {
+		if reminder.DailyNotifyTime == "" {
 			return nil
 		}
 		return rebuildDailyJobs(tx, reminder, channels)
 	}
-	// Keep all delivery timestamps in UTC. This matters for SQLite because the
-	// scheduler's timestamp predicate compares the stored values as text.
-	scheduledFor := reminder.DueAt.UTC()
-	runAt := scheduledFor
-	if reminder.SnoozedUntil != nil {
-		runAt = reminder.SnoozedUntil.UTC()
-	}
-	for _, ch := range channels {
-		raw := fmt.Sprintf("%d|%s|%s|%d", reminder.ID, reminder.DueAt.UTC().Format(time.RFC3339Nano), ch, reminder.Version)
-		sum := sha256.Sum256([]byte(raw))
-		job := DeliveryJob{
-			UserID: reminder.UserID, ReminderID: reminder.ID, Channel: ch,
-			ScheduledFor: scheduledFor, RunAt: runAt, Status: "pending",
-			IdempotencyKey: hex.EncodeToString(sum[:]),
+
+	now := time.Now().UTC()
+	occurrence := reminder.DueAt.UTC()
+	// 稍后提醒覆盖当前 occurrence：取消提前/到期任务，只留一条稍后任务。
+	// ScheduledFor 用用户选择的稍后时刻，OccurrenceAt 仍指向原 DueAt，避免与
+	// 到期任务共用唯一键；稍后成功后若 DueAt 仍未来，会重新建回到期任务。
+	if reminder.SnoozedUntil != nil && reminder.SnoozedUntil.After(now) {
+		snoozeAt := reminder.SnoozedUntil.UTC()
+		runAt := adjustWorkday(*reminder.SnoozedUntil, reminder.WorkdaysOnly)
+		for _, ch := range channels {
+			if err := upsertDeliveryJob(tx, newDeliveryJob(reminder, ch, snoozeAt, runAt, "snooze", 0, &occurrence)); err != nil {
+				return err
+			}
 		}
-		if err := tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "reminder_id"}, {Name: "channel"}, {Name: "scheduled_for"}},
-			DoUpdates: clause.Assignments(map[string]interface{}{
-				"run_at": runAt, "status": "pending", "attempt_count": 0,
-				"next_attempt_at": nil, "locked_at": nil, "worker_id": "",
-				"idempotency_key": job.IdempotencyKey, "last_error_code": "",
-				"last_error_message": "", "external_message_id": "",
-			}),
-		}).Create(&job).Error; err != nil {
+		return nil
+	}
+
+	// 到期任务保留逻辑 DueAt，仅把实际执行时间按工作日顺延。
+	dueRunAt := adjustWorkday(*reminder.DueAt, reminder.WorkdaysOnly)
+	for _, ch := range channels {
+		if err := upsertDeliveryJob(tx, newDeliveryJob(reminder, ch, occurrence, dueRunAt, "due", 0, &occurrence)); err != nil {
 			return err
+		}
+	}
+
+	// 提前任务按 DueAt 倒排；已过去的槽位不补发。
+	for _, slot := range advanceSlots(reminder, now) {
+		runAt := adjustWorkday(slot.At, reminder.WorkdaysOnly)
+		for _, ch := range channels {
+			if err := upsertDeliveryJob(tx, newDeliveryJob(reminder, ch, slot.At, runAt, "advance", slot.Sequence, &occurrence)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -441,49 +503,34 @@ func dailyNotifySlot(day time.Time, hhmm string, loc *time.Location) (time.Time,
 // （见 dispatcher.go 的 rollDailyJob）接着排下一天，链条永远不会跑在用户的
 // 当前设置前面。
 func rebuildDailyJobs(tx *gorm.DB, reminder Reminder, channels []string) error {
-	loc, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		loc = time.Local
+	if reminder.CompletedAt != nil || reminder.DailyNotifyTime == "" {
+		return nil
 	}
+	loc := shanghai()
 	now := time.Now()
 	var slot time.Time
-	ok := false
-	// 「稍后提醒」优先：用户点了稍后，就该在那个时刻响，而不是等下一次每日时刻。
-	// 稍后时间过后，rollDailyJob 会把链条接回每日节奏。
+	kind := "daily"
 	if reminder.SnoozedUntil != nil && reminder.SnoozedUntil.After(now) {
-		slot, ok = *reminder.SnoozedUntil, true
+		slot = *reminder.SnoozedUntil
+		kind = "snooze"
 	} else {
-		slot, ok = dailyNotifySlot(now, reminder.DailyNotifyTime, loc)
+		// 过期/失败的稍后状态必须持久清空，否则新 daily 任务从 DB 读回旧状态后仍会被取消。
+		if reminder.SnoozedUntil != nil {
+			if err := tx.Model(&Reminder{}).Where("id = ? AND user_id = ?", reminder.ID, reminder.UserID).Update("snoozed_until", nil).Error; err != nil {
+				return err
+			}
+			reminder.SnoozedUntil = nil
+		}
+		var ok bool
+		slot, ok = nextDailySlot(now, reminder.DailyNotifyTime, reminder.WorkdaysOnly, loc)
 		if !ok {
 			return nil
 		}
-		// 今天的时刻已经过去（或正好是现在）就顺延到明天：新建提醒不该立刻弹一条
-		// 「今天的 09:00」通知，那会让用户以为设置错了。
-		if !slot.After(now) {
-			slot, ok = dailyNotifySlot(now.AddDate(0, 0, 1), reminder.DailyNotifyTime, loc)
-			if !ok {
-				return nil
-			}
-		}
 	}
-	scheduledFor := slot.UTC()
+	runAt := adjustWorkday(slot, reminder.WorkdaysOnly)
+	occurrence := slot.UTC()
 	for _, ch := range channels {
-		raw := fmt.Sprintf("%d|%s|%s|daily", reminder.ID, scheduledFor.Format(time.RFC3339Nano), ch)
-		sum := sha256.Sum256([]byte(raw))
-		job := DeliveryJob{
-			UserID: reminder.UserID, ReminderID: reminder.ID, Channel: ch,
-			ScheduledFor: scheduledFor, RunAt: scheduledFor, Status: "pending",
-			IdempotencyKey: hex.EncodeToString(sum[:]),
-		}
-		if err := tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "reminder_id"}, {Name: "channel"}, {Name: "scheduled_for"}},
-			DoUpdates: clause.Assignments(map[string]interface{}{
-				"run_at": scheduledFor, "status": "pending", "attempt_count": 0,
-				"next_attempt_at": nil, "locked_at": nil, "worker_id": "",
-				"idempotency_key": job.IdempotencyKey, "last_error_code": "",
-				"last_error_message": "", "external_message_id": "",
-			}),
-		}).Create(&job).Error; err != nil {
+		if err := upsertDeliveryJob(tx, newDeliveryJob(reminder, ch, occurrence, runAt, kind, 0, &occurrence)); err != nil {
 			return err
 		}
 	}
@@ -528,11 +575,11 @@ func parseChannelTargets(raw string) []uint {
 func listReminders(db *gorm.DB, userID uint, view, query string, listID uint) ([]ReminderDTO, error) {
 	var rows []Reminder
 	q := db.Where("user_id = ? AND deleted_at IS NULL", userID)
-	now := time.Now()
-	loc, _ := time.LoadLocation("Asia/Shanghai")
+	now := time.Now().UTC()
+	loc := shanghai()
 	localNow := now.In(loc)
 	startToday := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
-	endToday := startToday.AddDate(0, 0, 1)
+	endToday := startToday.AddDate(0, 0, 1).UTC()
 	switch view {
 	case "today":
 		// 「每日通知」的提醒没有 due_at，但它每天都会在固定时刻提醒，属于
@@ -639,10 +686,21 @@ func deleteReminder(db *gorm.DB, userID, reminderID uint) error {
 }
 
 func completeReminder(db *gorm.DB, userID, reminderID uint) (ReminderDTO, error) {
+	return completeReminderWithGuard(db, userID, reminderID, 0)
+}
+
+// completeReminderWithGuard 用版本号防止循环提醒被重复完成；版本不匹配时
+// 直接返回当前状态，不再推进周期（前端随后刷新即可）。
+func completeReminderWithGuard(db *gorm.DB, userID, reminderID uint, expectedVersion uint) (ReminderDTO, error) {
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var item Reminder
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ? AND user_id = ? AND deleted_at IS NULL", reminderID, userID).First(&item).Error; err != nil {
 			return err
+		}
+		// 重复点击/重试完成请求必须幂等：已完成或版本已变化时直接返回当前状态，
+		// 不跳周期、不重复历史。
+		if item.CompletedAt != nil || (expectedVersion > 0 && item.Version != expectedVersion) {
+			return nil
 		}
 		now := time.Now()
 		// 次数上限到了（"共 5 次"已经完成 5 次）就当作一次性提醒结束，
@@ -653,7 +711,7 @@ func completeReminder(db *gorm.DB, userID, reminderID uint) (ReminderDTO, error)
 			if err := tx.Create(&history).Error; err != nil {
 				return err
 			}
-			next, err := nextOccurrenceWithCalendar(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor, item.RepeatInterval)
+			next, err := nextOccurrenceWithAnchor(*item.DueAt, item.RepeatRule, item.Calendar, item.LunarAnchor, item.RepeatInterval, item.RepeatAnchorAt)
 			if err != nil {
 				return err
 			}
@@ -732,7 +790,11 @@ func snoozeReminder(db *gorm.DB, userID, reminderID uint, until time.Time) (Remi
 		if err := tx.Where("id = ? AND user_id = ? AND completed_at IS NULL AND deleted_at IS NULL", reminderID, userID).First(&item).Error; err != nil {
 			return err
 		}
-		item.SnoozedUntil = &until
+		if item.DueAt == nil && item.DailyNotifyTime == "" {
+			return errors.New("纯待办不能设置稍后提醒，请先设置日期或每日通知时间")
+		}
+		utcUntil := until.UTC()
+		item.SnoozedUntil = &utcUntil
 		item.Version++
 		if err := tx.Save(&item).Error; err != nil {
 			return err
@@ -758,9 +820,8 @@ func snoozeReminder(db *gorm.DB, userID, reminderID uint, until time.Time) (Remi
 
 // nextOccurrenceWithCalendar dispatches to the lunar calendar when the
 // reminder follows it, and to the plain Gregorian rules otherwise. Lunar
-// recurrence never fails hard here: if the anchor is missing or unreadable
-// the reminder simply keeps its current due date, which leaves the delivery
-// jobs untouched.
+// recurrence returns an explicit error for a missing/corrupt lunar anchor so
+// completing a dirty row cannot rebuild the same past occurrence forever.
 func nextOccurrenceWithCalendar(t time.Time, rule, calendar, anchor string, interval int) (time.Time, error) {
 	if interval < 1 {
 		interval = 1
@@ -768,9 +829,9 @@ func nextOccurrenceWithCalendar(t time.Time, rule, calendar, anchor string, inte
 	if calendar == "lunar" {
 		parsed, ok := parseLunarAnchor(anchor)
 		if !ok {
-			return t, nil
+			return time.Time{}, errors.New("农历循环锚点缺失或无效，请重新编辑提醒后再完成")
 		}
-		loc, _ := time.LoadLocation("Asia/Shanghai")
+		loc := shanghai()
 		switch rule {
 		case "monthly":
 			return lunar.NextMonthlyOccurrence(parsed.Day, t, loc, interval)
@@ -809,8 +870,7 @@ func parseLunarAnchor(anchor string) (lunar.Date, bool) {
 func normalizeLunarAnchor(anchor string, due time.Time) (string, error) {
 	anchor = strings.TrimSpace(anchor)
 	if anchor == "" {
-		loc, _ := time.LoadLocation("Asia/Shanghai")
-		converted := lunar.FromTime(due.In(loc))
+		converted := lunar.FromTime(due.In(shanghai()))
 		return fmt.Sprintf("%d:%d", converted.Month, converted.Day), nil
 	}
 	parsed, ok := parseLunarAnchor(anchor)
@@ -844,6 +904,7 @@ func nextOccurrence(t time.Time, rule string, interval int) time.Time {
 // addMonthsClamped moves t forward by months, keeping its wall-clock time and
 // clamping the day to the target month's last day (Jan 31 → Feb 28).
 func addMonthsClamped(t time.Time, months int) time.Time {
+	t = t.In(shanghai())
 	day := t.Day()
 	firstOfTarget := time.Date(t.Year(), t.Month()+time.Month(months), 1,
 		t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())

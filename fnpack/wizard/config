@@ -43,6 +43,12 @@
             "message": "请输入非负整数"
           }
         ]
+      },
+      {
+        "type": "text",
+        "field": "wizard_host",
+        "label": "监听地址（留空=本机+局域网 IPv4；填 0.0.0.0 = 全部地址，含 IPv6，公网可达，有暴露风险）",
+        "initValue": ""
       }
     ]
   }

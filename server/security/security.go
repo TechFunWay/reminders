@@ -10,6 +10,7 @@ import (
 
 	"smallgo/server/auth"
 	"smallgo/server/database"
+	"smallgo/server/logger"
 	"smallgo/server/response"
 
 	"github.com/gin-gonic/gin"
@@ -109,30 +110,14 @@ func VerifyAnswers(db *gorm.DB, username string, a1, a2, a3 string, a1md5, a2md5
 		return fmt.Errorf("未设置安全问题")
 	}
 
-	ok1, migrate1 := verifyAnswer(sq.Answer1, a1, a1md5)
-	ok2, migrate2 := verifyAnswer(sq.Answer2, a2, a2md5)
-	ok3, migrate3 := verifyAnswer(sq.Answer3, a3, a3md5)
-	if !ok1 || !ok2 || !ok3 {
+	r1 := verifyAnswer(sq.Answer1, a1, a1md5)
+	r2 := verifyAnswer(sq.Answer2, a2, a2md5)
+	r3 := verifyAnswer(sq.Answer3, a3, a3md5)
+	if !r1.OK || !r2.OK || !r3.OK {
 		return fmt.Errorf("安全问题验证失败")
 	}
-	if migrate1 || migrate2 || migrate3 {
-		hashedA1, err := auth.HashPassword(a1)
-		if err != nil {
-			return ErrAnswerTooLong
-		}
-		hashedA2, err := auth.HashPassword(a2)
-		if err != nil {
-			return ErrAnswerTooLong
-		}
-		hashedA3, err := auth.HashPassword(a3)
-		if err != nil {
-			return ErrAnswerTooLong
-		}
-		if err := db.Model(&sq).Updates(map[string]interface{}{
-			"answer1": hashedA1,
-			"answer2": hashedA2,
-			"answer3": hashedA3,
-		}).Error; err != nil {
+	if updates := legacyAnswerUpgrades(sq, r1, r2, r3); len(updates) > 0 {
+		if err := db.Model(&sq).Updates(updates).Error; err != nil {
 			return err
 		}
 	}
@@ -140,17 +125,63 @@ func VerifyAnswers(db *gorm.DB, username string, a1, a2, a3 string, a1md5, a2md5
 	return nil
 }
 
-func verifyAnswer(stored, raw, legacyMD5 string) (bool, bool) {
-	if auth.VerifyPassword(stored, raw) {
-		return true, auth.IsLegacyHash(stored)
+// answerResult 是一次答案校验的结果。
+//
+// 只有 Upgrade 为真时才允许回写存储，而回写的值一定是 Raw（用户这次真正输入的原文）——
+// 兼容协议送来的哈希候选（sha256(原文) 或前端预处理的 MD5）本身**不回写**：
+// 那既会把已经更强的 bcrypt(sha256(原文)) 降级成 bcrypt(原文)，也会在原文留空时
+// 写成 bcrypt("")，等于把正确答案永久作废、同时给空串开门（2026-12-11 修复的缺陷）。
+type answerResult struct {
+	OK      bool
+	Raw     string
+	Upgrade bool
+}
+
+// verifyAnswer 按「原文 → sha256(原文) → 前端 MD5」的顺序匹配存储值。
+// 三个输入全空一律判不通过：存储里万一存在历史脏数据（如 bcrypt("")），
+// 也不能让「什么都不填」通过找回校验。
+func verifyAnswer(stored, raw, legacyMD5 string) answerResult {
+	if raw == "" && legacyMD5 == "" {
+		return answerResult{}
 	}
-	sum := sha256.Sum256([]byte(raw))
-	for _, candidate := range []string{hex.EncodeToString(sum[:]), legacyMD5} {
-		if candidate != "" && candidate != raw && auth.VerifyPassword(stored, candidate) {
-			return true, true
+	// 只有存储仍是历史 MD5 格式才需要升级；已是 bcrypt 的一律原样保留。
+	upgrade := raw != "" && auth.IsLegacyHash(stored)
+	candidates := []string{raw}
+	if raw != "" {
+		sum := sha256.Sum256([]byte(raw))
+		candidates = append(candidates, hex.EncodeToString(sum[:]))
+	}
+	candidates = append(candidates, legacyMD5)
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		if auth.VerifyPassword(stored, candidate) {
+			return answerResult{OK: true, Raw: raw, Upgrade: upgrade}
 		}
 	}
-	return false, false
+	return answerResult{}
+}
+
+// legacyAnswerUpgrades 汇总「本次真正拿到原文、且存储还是历史格式」的答案，
+// 逐题独立决定：拿不到原文的那一题保持原样，绝不被空串覆盖。
+func legacyAnswerUpgrades(sq database.SecurityQuestion, r1, r2, r3 answerResult) map[string]interface{} {
+	updates := map[string]interface{}{}
+	for i, r := range []answerResult{r1, r2, r3} {
+		if !r.Upgrade {
+			continue
+		}
+		hashed, err := auth.HashPassword(r.Raw)
+		if err != nil {
+			// 答案超过 bcrypt 的 72 字节上限：**不阻断找回**，只是这一题维持历史存储。
+			// 旧口径是整次验证直接报 ErrAnswerTooLong，等于把存量长答案的用户
+			// 永久锁在找回流程外；这里改成「验证照过、暂不升级」并记一条告警。
+			logger.Warn("安全问题答案过长，本次不升级为 bcrypt 存储：第 %d 题超过 72 字节", i+1)
+			continue
+		}
+		updates[fmt.Sprintf("answer%d", i+1)] = hashed
+	}
+	return updates
 }
 
 func VerifyAndResetPassword(db *gorm.DB, username string, a1, a2, a3 string, a1md5, a2md5, a3md5 string, newPassword string) error {

@@ -17,6 +17,36 @@ set -e
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# 把 zip 里的时间戳、权限、扩展字段等打包机元数据固定；中文文件名依赖 Python
+# zipfile 自动写入的 UTF-8 标志位，Windows 资源管理器解压才不会乱码。
+sanitize_zip_metadata() {
+  local archive=$1
+  python3 - "$archive" <<'PY'
+import os
+import sys
+import zipfile
+
+archive = sys.argv[1]
+tmp = archive + ".sanitized"
+with zipfile.ZipFile(archive, "r") as src, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as dst:
+    dst.comment = b""
+    for info in src.infolist():
+        name = info.filename
+        basename = name.rsplit("/", 1)[-1]
+        if basename == ".DS_Store" or basename.startswith("._"):
+            continue
+        clean = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+        clean.compress_type = zipfile.ZIP_DEFLATED
+        clean.create_system = 0
+        clean.external_attr = 0x10 if info.is_dir() else 0x20
+        clean.internal_attr = 0
+        clean.extra = b""
+        clean.comment = b""
+        dst.writestr(clean, src.read(info))
+os.replace(tmp, archive)
+PY
+}
+
 APP_NAME="reminder"
 PACKAGE_PREFIX="techfunway-reminders"
 VERSION=$(cat VERSION | tr -d '\n')
@@ -57,35 +87,26 @@ for PLATFORM in "${PLATFORMS[@]}"; do
   echo "Building ${OUTPUT_NAME}..."
 
   if [ "$GOOS" = "linux" ]; then
-    # Linux 目标要 CGO（mattn/go-sqlite3），需要 linux 的 C 工具链。两条路径：
-    #   1) 本机装了 zig —— 直接用 `zig cc -target <arch>-linux-musl` 交叉编译。
-    #      这是首选：Apple Silicon 上走 docker 的 linux/amd64 是 QEMU 模拟，
-    #      Go 编译器在里面会 SIGSEGV（2026-12-05 实测 `fatal error: fault`），
-    #      而且 arm64 主机跑 amd64 容器还慢一个数量级。
-    #   2) 没装 zig 才退回 golang:alpine 容器（x86 主机上仍然好用）。
-    ZIG_TARGET="x86_64-linux-musl"
-    [ "$GOARCH" = "arm64" ] && ZIG_TARGET="aarch64-linux-musl"
-    if command -v zig >/dev/null 2>&1; then
-      (cd server && \
-        CGO_ENABLED=1 \
-        CC="zig cc -target ${ZIG_TARGET}" \
-        ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
-        ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
-        GOOS=linux GOARCH=$GOARCH \
-        go build -ldflags "${LDFLAGS} -extldflags -static" -o "${OUTPUT_NAME}" .)
-    else
-      docker run --rm \
-        -v "${ROOT_DIR}/server:/src" \
-        -v "go-build-cache:/root/.cache/go-build" \
-        -v "go-mod-cache:/go/pkg/mod" \
-        -w /src \
-        --platform "linux/${GOARCH}" \
-        -e "LDFLAGS=${LDFLAGS}" \
-        -e "GOARCH=${GOARCH}" \
-        golang:1.26-alpine \
-        sh -c 'for i in 1 2 3; do apk add --no-cache gcc musl-dev && break; echo "apk retry $i"; sleep 5; done && CGO_ENABLED=1 go build -ldflags "$LDFLAGS -extldflags -static" -o reminder-linux-${GOARCH} .'
-      mv "server/reminder-linux-${GOARCH}" "server/${OUTPUT_NAME}"
+    # Linux 目标要 CGO（mattn/go-sqlite3），用本机 zig cc 交叉编译。
+    # **不再用 Docker 编译 Go**（2026-12-06 用户定调）：Docker 只用于镜像构建；
+    # 而且 Apple Silicon 上 docker 的 linux/amd64 是 QEMU 模拟，Go 编译器会在里面 SIGSEGV。
+    ZIG="${ZIG:-$(command -v zig 2>/dev/null || true)}"
+    if [ -z "$ZIG" ] || [ ! -x "$ZIG" ]; then
+      echo "错误：未找到 zig（brew install zig，或设 ZIG=/path/to/zig）" >&2
+      exit 1
     fi
+    case "$GOARCH" in
+      amd64) ZIG_TARGET="x86_64-linux-musl" ;;
+      arm64) ZIG_TARGET="aarch64-linux-musl" ;;
+      *) echo "错误：不支持的 Linux 架构：$GOARCH" >&2; exit 1 ;;
+    esac
+    (cd server && \
+      CGO_ENABLED=1 \
+      CC="$ZIG cc -target ${ZIG_TARGET}" \
+      ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/../tmp/tools/zig-cache" \
+      ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/../tmp/tools/zig-cache-local" \
+      GOOS=linux GOARCH=$GOARCH \
+      go build -ldflags "${LDFLAGS} -extldflags -static" -o "${OUTPUT_NAME}" .)
   elif [ "$GOOS" = "windows" ]; then
     (cd server && \
       CGO_ENABLED=1 \
@@ -114,12 +135,21 @@ for PLATFORM in "${PLATFORMS[@]}"; do
     rm "server/${OUTPUT_NAME}"
   fi
   cp -R server/static/dist "${BUILD_DIR}/${OUTPUT_NAME}/static/dist"
+  if [ "$GOOS" = "windows" ]; then
+    cp scripts/windows/* "${BUILD_DIR}/${OUTPUT_NAME}/"
+  else
+    cp scripts/unix/*.sh "${BUILD_DIR}/${OUTPUT_NAME}/"
+    chmod 755 "${BUILD_DIR}/${OUTPUT_NAME}"/*.sh
+  fi
 
   find "${BUILD_DIR}/${OUTPUT_NAME}" -name '.DS_Store' -delete
 
   cd "${ROOT_DIR}/${BUILD_DIR}"
   if [ "$GOOS" = "windows" ]; then
-    zip -qr "${OUTPUT_NAME}.zip" "${OUTPUT_NAME}"
+    # 中文文件名（启动.bat / 停止.bat）必须带 UTF-8 标志位，否则 Windows
+    # 资源管理器解压出来是乱码；Info-ZIP 的 zip 不置这个标志，改用 mkzip.py。
+    python3 "$ROOT_DIR/scripts/mkzip.py" . "$OUTPUT_NAME"
+    sanitize_zip_metadata "$OUTPUT_NAME.zip"
   else
     COPYFILE_DISABLE=1 tar czf "${OUTPUT_NAME}.tar.gz" "${OUTPUT_NAME}"
   fi
@@ -148,6 +178,8 @@ fi
 # 拷贝到目标主机后 docker compose up -d 即可运行；latest 文件原样分发。
 sed "s|techfunways/reminders:latest|techfunways/reminders:${VERSION}|" deploy/docker-compose.yml > "${BUILD_DIR}/docker-compose.yml"
 cp deploy/docker-compose.latest.yml "${BUILD_DIR}/docker-compose.latest.yml"
+# 发行版附件里钉版本的 compose 用带版本号的文件名（docker-compose.v<版本>.yml），与 latest 一起上传。
+cp "${BUILD_DIR}/docker-compose.yml" "${BUILD_DIR}/docker-compose.${VERSION}.yml"
 echo "Copied docker-compose.yml and docker-compose.latest.yml"
 
 # 目录说明：告诉用户每个文件是什么、哪个能装飞牛（2026-12-02 实测有用户

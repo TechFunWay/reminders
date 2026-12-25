@@ -14,7 +14,7 @@
           class="w-16"
           aria-label="过期提醒间隔"
           @change="applyCustom"
-          @keydown.enter="applyCustom"
+          @keydown.enter.prevent="applyCustom"
         />
         <select v-model="customUnit" @change="applyCustom">
           <option :value="1">分钟</option>
@@ -37,7 +37,7 @@
           class="w-16"
           aria-label="过期提醒次数"
           @change="applyCount"
-          @keydown.enter="applyCount"
+          @keydown.enter.prevent="applyCount"
         />
         <span class="shrink-0 text-[11px] font-semibold text-muted-foreground">次</span>
       </template>
@@ -166,6 +166,6 @@ function applyCustom() {
 </script>
 
 <style scoped>
-select { @apply h-9 w-full rounded-xl border border-border bg-surface px-3 text-xs font-medium text-foreground outline-none focus:border-brand-500/50; }
-input { @apply h-9 rounded-xl border border-border bg-surface px-2 text-xs font-medium text-foreground outline-none focus:border-brand-500/50; }
+select { @apply h-9 w-full rounded-xl border border-border bg-surface px-3 text-base font-medium text-foreground outline-none focus:border-brand-500/50 sm:text-xs; }
+input { @apply h-9 rounded-xl border border-border bg-surface px-2 text-base font-medium text-foreground outline-none focus:border-brand-500/50 sm:text-xs; }
 </style>

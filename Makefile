@@ -55,16 +55,17 @@ build-backend:
 	mkdir -p build
 	cd server && go build -ldflags "$(LDFLAGS)" -o ../build/$(APP_NAME) .
 
+# Linux 交叉编译用本机 zig cc，不用 Docker（2026-12-06 用户定调：Docker 只用于镜像构建）。
+# Apple Silicon 上 docker --platform linux/amd64 走 QEMU，go build 会随机 SIGSEGV。
+ZIG ?= $(firstword $(wildcard $(CURDIR)/../tmp/tools/zig-*/zig) $(wildcard $(HOME)/tools/zig/zig))
+# zig 默认把缓存写到 $HOME/.cache/zig；DSH 里 HOME 不可写，显式指到仓库同级 tmp/。
+ZIG_CACHE ?= $(CURDIR)/../tmp/tools/zig-cache
+
 build-linux:
-	docker run --rm \
-		-v "$(CURDIR)/server:/src" \
-		-v "go-build-cache:/root/.cache/go-build" \
-		-v "go-mod-cache:/go/pkg/mod" \
-		-w /src \
-		--platform linux/amd64 \
-		-e "LDFLAGS=$(LDFLAGS)" \
-		golang:1.26-alpine \
-		sh -c 'apk add --no-cache gcc musl-dev && CGO_ENABLED=1 go build -ldflags "$$LDFLAGS -extldflags -static" -o reminder-linux-amd64 .'
+	@test -x "$(ZIG)" || { echo "未找到 zig：brew install zig，或 make build-linux ZIG=/path/to/zig"; exit 1; }
+	cd server && ZIG_GLOBAL_CACHE_DIR="$(ZIG_CACHE)" ZIG_LOCAL_CACHE_DIR="$(ZIG_CACHE)" \
+		CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC="$(ZIG) cc -target x86_64-linux-musl" \
+		go build -ldflags "$(LDFLAGS) -extldflags -static" -o reminder-linux-amd64 .
 
 build-docker:
 	bash scripts/build-docker.sh

@@ -9,6 +9,7 @@ import (
 )
 
 type Config struct {
+	Host               string
 	Port               int
 	DataDir            string
 	WebDir             string
@@ -31,6 +32,8 @@ type Config struct {
 	FnOSApp       bool
 	GatewaySocket string
 	GatewayPrefix string
+	// GatewayWebDir 是网关前缀版前端目录；WebDir 始终是直连版前端目录。
+	GatewayWebDir string
 	// DeviceType 标识部署形态（fnos|docker|空），仅用于匿名统计上报的
 	// 平台分布；不参与任何业务逻辑。
 	DeviceType string
@@ -41,6 +44,7 @@ type Config struct {
 var C Config
 
 func Parse() Config {
+	flag.StringVar(&C.Host, "host", "", "监听地址：留空=仅本机回环+局域网 IPv4（不监听 IPv6 全地址）；0.0.0.0=全部地址（含 IPv6，公网可达）；127.0.0.1=仅本机（环境变量 HOST）")
 	flag.IntVar(&C.Port, "port", 8906, "服务监听端口（环境变量 PORT）")
 	flag.StringVar(&C.DataDir, "data-dir", "./data", "数据目录：数据库、上传文件、日志（环境变量 DATA_DIR）")
 	flag.StringVar(&C.WebDir, "web-dir", "./", "前端静态文件目录")
@@ -56,6 +60,7 @@ func Parse() Config {
 	flag.BoolVar(&C.LogConsole, "log-console", false, "同时将运行日志输出到终端（默认 false，环境变量 LOG_CONSOLE）")
 	flag.BoolVar(&C.FnOSApp, "fnos-app", false, "以飞牛 fnOS 统一网关应用模式运行")
 	flag.StringVar(&C.GatewaySocket, "gateway-socket", "", "飞牛统一网关 Unix Socket 路径（仅 -fnos-app）")
+	flag.StringVar(&C.GatewayWebDir, "gateway-web-dir", "", "飞牛网关前缀版前端目录（默认与 web-dir 相同）")
 	flag.StringVar(&C.GatewayPrefix, "gateway-prefix", "/app/techfunway-reminders", "飞牛统一网关路径前缀（仅 -fnos-app）")
 	flag.StringVar(&C.DeviceType, "device-type", "", "部署形态标识（fnos/docker，仅用于匿名统计的平台分布，环境变量 DEVICE_TYPE）")
 	flag.BoolVar(&C.DisableStats, "disable-stats", false, "禁用匿名使用统计上报（也可设置环境变量 DISABLE_STATS=1）")
@@ -81,6 +86,9 @@ func Parse() Config {
 		return C
 	}
 
+	if v := os.Getenv("HOST"); v != "" {
+		C.Host = v
+	}
 	if v := os.Getenv("PORT"); v != "" {
 		if i, err := strconv.Atoi(v); err == nil {
 			C.Port = i
@@ -136,6 +144,9 @@ func Parse() Config {
 	// 就不猜（传错是调用方的责任，由启动告警明确指出）。
 	if !webDirExplicit {
 		C.WebDir = resolveWebDir(C.WebDir)
+	}
+	if C.GatewayWebDir == "" {
+		C.GatewayWebDir = C.WebDir
 	}
 
 	if C.UploadDir == "" {
@@ -200,10 +211,14 @@ func PrintHelp() {
 
 用法:
   reminder [选项]
-  reminder help            显示本帮助
+  reminder setup|start|stop|restart|status
+ reminder help            显示本帮助
   reminder -version        显示版本信息
 
 启动参数:
+  -host string
+        监听地址：留空=只绑本机回环 127.0.0.1 与局域网 IPv4 地址（不监听 IPv6 全地址）；
+        0.0.0.0 = 全部地址（含 IPv6，公网可达）；127.0.0.1 = 仅本机；环境变量 HOST
   -port int
         服务监听端口（默认 8906，环境变量 PORT）
   -data-dir string
@@ -240,7 +255,7 @@ func PrintHelp() {
         显示本帮助
 
 环境变量:
-  PORT、DATA_DIR、DB_PATH、ENV、RATE_LIMIT、CORS_ORIGIN、LOG_RETENTION_DAYS、
+  HOST、PORT、DATA_DIR、DB_PATH、ENV、RATE_LIMIT、CORS_ORIGIN、LOG_RETENTION_DAYS、
   LOG_CONSOLE、DEVICE_TYPE、DISABLE_STATS
   环境变量的优先级高于启动参数。
 

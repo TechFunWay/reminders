@@ -1,6 +1,6 @@
 import request from './request'
 
-export type ReminderChannel = 'inapp' | 'email' | 'sms' | 'feishu' | 'qq' | 'dingtalk' | 'wechat'
+export type ReminderChannel = 'inapp' | 'email' | 'sms' | 'feishu' | 'qq' | 'dingtalk' | 'wechat' | 'bark'
 
 export interface ReminderList {
   id: number
@@ -36,6 +36,10 @@ export interface ReminderItem {
   channels: ReminderChannel[]
   channel_targets?: Record<string, number[]>
   repeat_notify_minutes: number
+  advance_notify_minutes?: number
+  advance_notify_count?: number
+  workdays_only?: boolean
+  template_id?: string
   created_at: string
   updated_at: string
 }
@@ -56,8 +60,35 @@ export interface SaveReminderInput {
   repeat_interval?: number
   repeat_count?: number
   repeat_notify_count?: number
+  advance_notify_minutes?: number
+  advance_notify_count?: number
+  workdays_only?: boolean
+  template_id?: string
   channels?: ReminderChannel[]
   version?: number
+}
+
+export interface ReminderTemplate {
+  id: string
+  name: string
+  description: string
+  variables: string[]
+  channels: ReminderChannel[]
+}
+
+export type NotificationPreviewKind = 'advance' | 'due' | 'repeat' | 'daily' | 'snooze'
+
+export interface NotificationTemplatePreview {
+  title: string
+  body: string
+  channel: ReminderChannel
+  template_id: string
+}
+
+export interface PreviewReminderTemplateInput extends SaveReminderInput {
+  channel: ReminderChannel
+  kind: NotificationPreviewKind
+  reminder_id?: number
 }
 
 export interface ChannelBindingItem {
@@ -130,12 +161,16 @@ export const createReminder = (data: SaveReminderInput) => request.post('/api/re
 export const updateReminder = (id: number, data: SaveReminderInput) =>
   request.put(`/api/reminder/items/${id}`, data)
 export const deleteReminder = (id: number) => request.delete(`/api/reminder/items/${id}`)
-export const completeReminder = (id: number) => request.post(`/api/reminder/items/${id}/complete`)
+export const completeReminder = (id: number, version?: number) =>
+  request.post(`/api/reminder/items/${id}/complete`, version ? { version } : {})
 export const restoreReminder = (id: number) => request.post(`/api/reminder/items/${id}/restore`)
 export const snoozeReminder = (id: number, until: string) =>
   request.post(`/api/reminder/items/${id}/snooze`, { until })
 
 export const getNotifications = () => request.get('/api/reminder/notifications')
+export const getReminderTemplates = () => request.get('/api/reminder/templates')
+export const previewReminderTemplate = (data: PreviewReminderTemplateInput) =>
+  request.post('/api/reminder/templates/preview', data)
 export const getUnreadCount = () => request.get('/api/reminder/notifications/unread-count')
 export const markNotificationRead = (id: number) => request.post(`/api/reminder/notifications/${id}/read`)
 export const markAllNotificationsRead = () => request.post('/api/reminder/notifications/read-all')

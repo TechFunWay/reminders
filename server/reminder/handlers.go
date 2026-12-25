@@ -25,6 +25,9 @@ func setupAuthRoutes(api *gin.RouterGroup, db *gorm.DB) {
 	group.PATCH("/lists/:id", handleUpdateList(db))
 	group.DELETE("/lists/:id", handleDeleteList(db))
 
+	group.GET("/templates", handleListTemplates(db))
+	group.POST("/templates/preview", handlePreviewTemplate(db))
+
 	group.GET("/items", handleListReminders(db))
 	group.POST("/items", handleCreateReminder(db))
 	group.GET("/items/:id", handleGetReminder(db))
@@ -347,7 +350,11 @@ func handleCompleteReminder(db *gorm.DB) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		item, err := completeReminder(db, currentUserID(c), id)
+		var in struct {
+			Version uint `json:"version"`
+		}
+		_ = c.ShouldBindJSON(&in)
+		item, err := completeReminderWithGuard(db, currentUserID(c), id, in.Version)
 		if err != nil {
 			writeServiceError(c, err)
 			return
@@ -502,10 +509,10 @@ func handleLunarConvert(db *gorm.DB) gin.HandlerFunc {
 func handleSummary(db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		userID := currentUserID(c)
-		loc, _ := time.LoadLocation("Asia/Shanghai")
-		now := time.Now()
+		loc := shanghai()
+		now := time.Now().UTC()
 		local := now.In(loc)
-		endToday := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1)
+		endToday := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, 1).UTC()
 		var counts struct {
 			Today     int64
 			Planned   int64

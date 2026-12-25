@@ -293,14 +293,13 @@ func TestActiveEmailRecipientsFiltersByReminderTargets(t *testing.T) {
 		t.Fatalf("expected only the selected mailbox, got %v", recipients)
 	}
 
-	// A selection that matches nothing (mailbox unbound meanwhile) falls back
-	// to all active mailboxes instead of dropping the reminder.
+	// 显式选择失效时必须 fail closed，不能把提醒扩散到其他邮箱。
 	recipients, err = activeEmailRecipients(appDB, userID, []uint{9999})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("expected error for stale explicit target")
 	}
-	if len(recipients) != 2 {
-		t.Fatalf("expected fallback to all mailboxes, got %v", recipients)
+	if recipients != nil {
+		t.Fatalf("stale target must not resolve to any mailbox, got %v", recipients)
 	}
 }
 

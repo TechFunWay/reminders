@@ -6,6 +6,8 @@ export default defineConfig({
   plugins: [vue()],
   server: {
     port: 3000,
+    // 教程 Markdown 直接引用仓库 docs/ 下的原文（?raw 内联），开发服务器需要放行上一级目录。
+    fs: { allow: ['..'] },
     proxy: {
       '/api': {
         target: 'http://localhost:8906',

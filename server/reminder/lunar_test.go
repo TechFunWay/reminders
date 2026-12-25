@@ -101,8 +101,8 @@ func TestCompleteLunarYearlyAdvancesToNextLunarBirthday(t *testing.T) {
 		t.Fatalf("expected next occurrence at lunar 2027-8-15, got %d-%d-%d (%s)",
 			lunarDate.Year, lunarDate.Month, lunarDate.Day, next.DueAt.Format("2006-01-02"))
 	}
-	if next.DueAt.Hour() != 9 || next.DueAt.Minute() != 0 {
-		t.Fatalf("expected the original 09:00 time-of-day, got %s", next.DueAt.Format("15:04"))
+	if next.DueAt.In(loc).Hour() != 9 || next.DueAt.In(loc).Minute() != 0 {
+		t.Fatalf("expected the original 09:00 time-of-day, got %s", next.DueAt.In(loc).Format("15:04"))
 	}
 
 	// 推进后应重建投递任务，只保留一个 pending 任务。

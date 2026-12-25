@@ -82,7 +82,7 @@ func TestSummaryUsesTwoAggregateQueries(t *testing.T) {
 	defer cleanup()
 
 	const userID = 72
-	now := time.Now()
+	now := time.Now().UTC()
 	past := now.Add(-time.Hour)
 	future := now.Add(time.Hour)
 	completedAt := now

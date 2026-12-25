@@ -7,4 +7,9 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 
 configure_port "${wizard_service_port:-}"
 
+# 安装/升级后显式启动并等待健康检查就绪，避免应用中心提前显示“打开”。
+if [ -f "${SCRIPT_DIR}/main" ]; then
+    bash "${SCRIPT_DIR}/main" start || exit $?
+fi
+
 exit 0

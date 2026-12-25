@@ -1,19 +1,38 @@
+# 提醒事项 Docker Compose 部署文件（仓库根目录版，跟随 latest 镜像）
+#
+# 零基础照做：
+#   1. 确认已安装 Docker（终端执行 docker --version 能看到版本号）。
+#   2. 在本文件所在目录打开终端，执行：docker compose up -d
+#   3. 浏览器打开 http://127.0.0.1:8906 或 http://本机局域网IP:8906 开始使用。
+#   4. 看状态：docker compose ps；看日志：docker compose logs -f；停止：docker compose down。
+#
+# 常见问题：
+#   - 端口 8906 被占用：把 ports 里的 "8906:8906" 改成 "18906:8906"，只改冒号左边。
+#   - 拉镜像失败：检查能否访问 Docker Hub，或先 docker load -i 导入离线镜像归档。
+#   - 旧版命名卷迁移：见下面 volumes 注释，不迁移会看不到旧数据（旧卷仍保留）。
 services:
   techfunway-reminders:
-    # Tracks the newest published image.
+    # 使用的 Docker 镜像：latest 跟随最新发布版本；改错会拉不到镜像或启动失败。
     image: techfunways/reminders:latest
+    # 容器在 Docker 里显示的名字：同一台机器不能和其他容器重名。
     container_name: techfunway-reminders
+    # 端口映射「宿主机端口:容器内端口」：容器内固定 8906 不要改右边，只按需改左边。
     ports:
       - "8906:8906"
     volumes:
-      # 数据库、上传文件、日志和配置均持久化在此卷中。
-      - techfunway-reminders-data:/app/data
+      # 数据目录：把本文件同级 ./data 挂载到容器内 /app/data，首次启动自动创建。
+      # 里面是数据库、上传文件和日志；升级别删，彻底清空要 down 后手动删 ./data 文件夹。
+      # 旧版命名卷 techfunway-reminders-data 迁移命令：
+      #   docker run --rm -v techfunway-reminders-data:/from -v "$PWD/data":/to alpine sh -c 'cp -a /from/. /to/'
+      - ./data:/app/data
     environment:
+      # 运行环境：release 表示正式模式，一般不用改。
       - ENV=release
+      # 数据目录在容器内的路径：必须和上面 volumes 冒号右边一致，改错会找不到数据。
       - DATA_DIR=/app/data
-      # device-type=docker 仅用于匿名统计的平台分布；DISABLE_STATS=1 可完全关闭上报
+      # 想完全关闭匿名使用统计时取消下一行注释并设为 1；默认不填即开启，统计不含个人信息。
+      # - DISABLE_STATS=1
+    # 启动程序及参数：-data-dir 数据目录、-web-dir 前端目录、-device-type 部署形态标识，一般不用改。
     command: ["-data-dir", "/app/data", "-web-dir", "./static/dist", "-device-type", "docker"]
+    # 重启策略：容器异常退出或机器重启后自动拉起；手动停掉后不再自动启动。
     restart: unless-stopped
-
-volumes:
-  techfunway-reminders-data:

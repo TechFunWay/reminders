@@ -76,21 +76,37 @@
             <span v-if="summary.all" class="nav-count">{{ summary.all }}</span>
           </RouterLink>
 
-          <RouterLink
-            v-for="list in lists"
-            :key="list.id"
-            :to="`/admin/list/${list.id}`"
-            class="nav-row"
-            :class="{ 'nav-row-active': route.path === `/admin/list/${list.id}` }"
-            @click="mobileOpen = false"
-          >
-            <span class="h-2.5 w-2.5 rounded-full ring-4 ring-current/10" :style="{ color: listColor(list.color), background: listColor(list.color) }"></span>
-            <span class="flex-1 truncate">{{ list.name }}</span>
-            <span v-if="list.open_count" class="nav-count">{{ list.open_count }}</span>
-          </RouterLink>
+          <div v-for="list in lists" :key="list.id" class="relative">
+            <RouterLink
+              :to="`/admin/list/${list.id}`"
+              class="nav-row"
+              :class="[{ 'nav-row-active': route.path === `/admin/list/${list.id}` }, list.is_default ? '' : 'pr-10']"
+              @click="mobileOpen = false"
+            >
+              <span class="h-2.5 w-2.5 rounded-full ring-4 ring-current/10" :style="{ color: listColor(list.color), background: listColor(list.color) }"></span>
+              <span class="flex-1 truncate">{{ list.name }}</span>
+              <span v-if="list.open_count" class="nav-count">{{ list.open_count }}</span>
+            </RouterLink>
+            <button
+              v-if="!list.is_default"
+              type="button"
+              class="list-delete"
+              :aria-label="`删除清单 ${list.name}`"
+              :title="`删除清单「${list.name}」`"
+              @click="askDeleteList(list)"
+            >
+              <svg viewBox="0 0 24 24" class="h-4 w-4" fill="none" stroke="currentColor"><path d="M4 7h16M9 7V4.8A.8.8 0 0 1 9.8 4h4.4a.8.8 0 0 1 .8.8V7m-8 0 .8 12.2a1 1 0 0 0 1 .8h6.4a1 1 0 0 0 1-.8L16 7M10 11v5m4-5v5" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
         </nav>
 
         <div class="border-t border-border/70 p-3">
+          <RouterLink to="/admin/tutorial" class="nav-row" :class="{ 'nav-row-active': route.path === '/admin/tutorial' }" @click="mobileOpen = false">
+            <span class="nav-symbol bg-sky-500/12 text-sky-500">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H6.5A2.5 2.5 0 0 1 4 17.5v-12Z" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 7h8M8 11h6" stroke-width="1.8" stroke-linecap="round"/></svg>
+            </span>
+            <span class="flex-1">使用教程</span>
+          </RouterLink>
           <RouterLink to="/admin/channels" class="nav-row" :class="{ 'nav-row-active': route.path === '/admin/channels' }">
             <span class="nav-symbol bg-violet-500/12 text-violet-500">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M8 12h8m-8 4h5m6-11H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4l3 3 3-3h4a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Z" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -185,6 +201,20 @@
 
     <!-- 赞赏支持弹窗 -->
     <SupportModal />
+
+    <ConfirmDialog
+      :model-value="!!pendingDeleteList"
+      danger
+      title="删除清单？"
+      :message="`删除清单「${pendingDeleteList?.name || ''}」后，里面的提醒会移到默认清单，提醒本身不会丢失。`"
+      confirm-text="删除"
+      loading-text="删除中…"
+      :loading="deletingList"
+      @update:model-value="(open) => { if (!open && !deletingList) closeDeleteList() }"
+      @confirm="confirmDeleteList"
+    >
+      <p v-if="listDeleteError" class="mt-2 text-xs leading-5 text-rose-500">{{ listDeleteError }}</p>
+    </ConfirmDialog>
   </div>
 </template>
 
@@ -192,6 +222,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import Toast from '../components/Toast.vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import SupportModal from '../components/SupportModal.vue'
 import UiThemeToggle from '../components/ui/ThemeToggle.vue'
 import ReminderAlert from '../components/ReminderAlert.vue'
@@ -200,6 +231,7 @@ import { useSupportStore } from '../stores/support'
 import {
   completeReminder,
   createList,
+  deleteList,
   getLists,
   getNotifications,
   getRevision,
@@ -221,6 +253,9 @@ const lists = ref<ReminderList[]>([])
 const summary = ref<Record<string, number>>({})
 const creatingList = ref(false)
 const newListName = ref('')
+const pendingDeleteList = ref<ReminderList | null>(null)
+const deletingList = ref(false)
+const listDeleteError = ref('')
 const listInput = ref<HTMLInputElement | null>(null)
 const realtimeToast = ref('')
 const appVersion = ref('')
@@ -281,6 +316,35 @@ async function submitList() {
   newListName.value = ''
   creatingList.value = false
   await refreshNavigation()
+}
+function askDeleteList(list: ReminderList) {
+  if (list.is_default) return
+  listDeleteError.value = ''
+  pendingDeleteList.value = list
+}
+function closeDeleteList() {
+  pendingDeleteList.value = null
+  listDeleteError.value = ''
+}
+async function confirmDeleteList() {
+  const list = pendingDeleteList.value
+  if (!list || deletingList.value) return
+  deletingList.value = true
+  listDeleteError.value = ''
+  try {
+    await deleteList(list.id)
+    if (route.path === `/admin/list/${list.id}`) router.push('/admin/all')
+    closeDeleteList()
+    await refreshNavigation()
+    // 清单里的提醒已并入默认清单，当前列表与其它设备都要跟着刷新。
+    window.dispatchEvent(new CustomEvent('reminder-data-changed'))
+    realtimeToast.value = `已删除清单「${list.name}」，其中的提醒已移到默认清单`
+  } catch (err: any) {
+    // 失败留在浮层里说明原因（默认清单不可删、网络异常等），不静默关闭。
+    listDeleteError.value = err?.response?.data?.message || '删除清单失败，请重试'
+  } finally {
+    deletingList.value = false
+  }
 }
 async function refreshNavigation() {
   try {
@@ -600,6 +664,7 @@ onBeforeUnmount(() => {
 .nav-symbol :deep(svg), .mobile-tab :deep(svg) { width: 18px; height: 18px; }
 .nav-count { @apply min-w-6 rounded-full bg-muted px-1.5 py-0.5 text-center text-[10px] font-bold text-muted-foreground; }
 .tiny-add { @apply flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground; }
+.list-delete { @apply absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-muted-foreground/60 transition-colors hover:bg-rose-500/10 hover:text-rose-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500/40; }
 .sub-link { @apply ml-11 block rounded-lg px-3 py-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground; }
 .topbar { @apply sticky top-0 z-30 flex h-12 items-center border-b border-border/70 bg-background/75 px-3.5 backdrop-blur-xl sm:h-16 sm:px-6 lg:h-[76px] lg:px-8 xl:px-10; }
 .icon-button { @apply flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition hover:bg-muted hover:text-foreground sm:h-10 sm:w-10; }

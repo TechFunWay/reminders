@@ -18,6 +18,18 @@ set -e
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
+# fnos-osmin-gate：飞牛统一网关强制要求 os_min_version ≥ 1.1.3100（2026-12-21 审核驳回，防再犯）
+python3 - <<'FNOSOSMINGATE'
+import re, sys
+m = re.search(r'^os_min_version\s*=\s*(\S+)', open('fnpack/manifest', encoding='utf-8').read(), re.M)
+v = m.group(1) if m else ''
+try:
+    ok = tuple(int(x) for x in v.split('.')) >= (1, 1, 3100)
+except ValueError:
+    ok = False
+if not ok:
+    sys.exit('错误：os_min_version=%s 低于统一网关要求的 1.1.3100，飞牛上架会被审核驳回' % (v or '缺失'))
+FNOSOSMINGATE
 
 APP_NAME=$(python3 -c "import json; print(json.load(open('app.json'))['appname'])")
 APP_DISPLAY_NAME=$(python3 -c "import json; print(json.load(open('app.json'))['display_name'])")
@@ -65,15 +77,17 @@ if ! command -v docker &>/dev/null; then
   exit 1
 fi
 
-echo "Building frontend..."
-if [ ! -d web/node_modules ]; then
-  VITE_FNOS_APP=true VITE_BASE_PATH="/app/${FNOS_PKG_NAME}/" npm --prefix web ci
-fi
-VITE_FNOS_APP=true VITE_BASE_PATH="/app/${FNOS_PKG_NAME}/" npm --prefix web run build
-
-echo "Copying frontend..."
+echo "Building direct frontend..."
+VITE_FNOS_APP=false VITE_BASE_PATH="/" npm --prefix web run build
+rm -rf tmp/fnpack-www tmp/fnpack-ui
+mkdir -p tmp/fnpack-www tmp/fnpack-ui
+cp -R web/dist/. tmp/fnpack-www/
 rm -rf server/static/dist
-cp -r web/dist server/static/dist
+cp -R web/dist server/static/dist
+
+echo "Building gateway frontend..."
+VITE_FNOS_APP=true VITE_BASE_PATH="/app/${FNOS_PKG_NAME}/" npm --prefix web run build
+cp -R web/dist/. tmp/fnpack-ui/
 
 BUILD_DIR="release/${VERSION}"
 mkdir -p ${BUILD_DIR}
@@ -86,34 +100,27 @@ for ARCH in "amd64" "arm64"; do
   if [ "$ARCH" = "amd64" ]; then FILE_ARCH="x86"; fi
   echo "Building fnOS package for ${ARCH}..."
 
-  # CGO（mattn/go-sqlite3）需要目标平台的 C 工具链。与 build-all.sh 保持同一套
-  # 策略：本机有 zig 就 `zig cc -target <arch>-linux-musl` 直接交叉编译，
-  # 没有才退回 golang:alpine 容器。Apple Silicon 上 docker 的 linux/amd64 是
-  # QEMU 模拟，Go 编译器会在里面 SIGSEGV，必须走 zig。
-  ZIG_TARGET="x86_64-linux-musl"
-  [ "$ARCH" = "arm64" ] && ZIG_TARGET="aarch64-linux-musl"
-  if command -v zig >/dev/null 2>&1; then
-    echo "  Compiling Go binary via zig (CGO_ENABLED=1, linux/${ARCH})..."
-    (cd server && \
-      CGO_ENABLED=1 \
-      CC="zig cc -target ${ZIG_TARGET}" \
-      ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
-      ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/tmp/zig-cache" \
-      GOOS=linux GOARCH=${ARCH} \
-      go build -ldflags "${LDFLAGS} -extldflags -static" -o "reminder-linux-${ARCH}" .)
-  else
-    echo "  Compiling Go binary via Docker (CGO_ENABLED=1, linux/${ARCH})..."
-    docker run --rm \
-      -v "${ROOT_DIR}/server:/src" \
-      -v "go-build-cache:/root/.cache/go-build" \
-      -v "go-mod-cache:/go/pkg/mod" \
-      -w /src \
-      --platform "linux/${ARCH}" \
-      -e "LDFLAGS=${LDFLAGS}" \
-      -e "ARCH=${ARCH}" \
-      golang:1.26-alpine \
-      sh -c 'for i in 1 2 3; do apk add --no-cache gcc musl-dev && break; echo "apk retry $i"; sleep 5; done && CGO_ENABLED=1 go build -ldflags "$LDFLAGS -extldflags -static" -o "reminder-linux-${ARCH}" .'
+  # CGO（mattn/go-sqlite3）需要目标平台的 C 工具链，用本机 zig cc 交叉编译。
+  # **不再用 Docker 编译 Go**（2026-12-06 用户定调）：Docker 只用于镜像构建；
+  # 而且 Apple Silicon 上 docker 的 linux/amd64 是 QEMU 模拟，Go 编译器会在里面 SIGSEGV。
+  ZIG="${ZIG:-$(command -v zig 2>/dev/null || true)}"
+  if [ -z "$ZIG" ] || [ ! -x "$ZIG" ]; then
+    echo "错误：未找到 zig（brew install zig，或设 ZIG=/path/to/zig）" >&2
+    exit 1
   fi
+  case "$ARCH" in
+    amd64) ZIG_TARGET="x86_64-linux-musl" ;;
+    arm64) ZIG_TARGET="aarch64-linux-musl" ;;
+    *) echo "错误：不支持的 Linux 架构：$ARCH" >&2; exit 1 ;;
+  esac
+  echo "  Compiling Go binary with zig cc (CGO_ENABLED=1, linux/${ARCH}, target ${ZIG_TARGET})..."
+  (cd server && \
+    CGO_ENABLED=1 \
+    CC="$ZIG cc -target ${ZIG_TARGET}" \
+    ZIG_GLOBAL_CACHE_DIR="${ROOT_DIR}/../tmp/tools/zig-cache" \
+    ZIG_LOCAL_CACHE_DIR="${ROOT_DIR}/../tmp/tools/zig-cache-local" \
+    GOOS=linux GOARCH=${ARCH} \
+    go build -ldflags "${LDFLAGS} -extldflags -static" -o "reminder-linux-${ARCH}" .)
 
   # Prepare build directory
   BUILD_PACK="${BUILD_DIR}/${APP_NAME}_${ARCH}"
@@ -134,8 +141,10 @@ for ARCH in "amd64" "arm64"; do
   chmod +x "${BUILD_PACK}/app/reminder"
   rm server/reminder-linux-${ARCH}
 
-  # Copy frontend to app/ui
-  cp -r server/static/dist/* "${BUILD_PACK}/app/ui/"
+  # 飞牛包同时携带直连版 www/ 与网关版 ui/。
+  mkdir -p "${BUILD_PACK}/app/www"
+  cp -r tmp/fnpack-www/. "${BUILD_PACK}/app/www/"
+  cp -r tmp/fnpack-ui/. "${BUILD_PACK}/app/ui/"
 
   # Generate manifest with correct platform
   if [ "$ARCH" = "amd64" ]; then
@@ -154,7 +163,7 @@ for ARCH in "amd64" "arm64"; do
 
   # Build with fnpack
   cd "${BUILD_PACK}"
-  fnpack build
+  fnpack_build
   cd "$ROOT_DIR"
 
   # Move the built fpk to release directory（文件名带版本号）
@@ -186,6 +195,8 @@ fi
 [ -f CHANGELOG.md ] && cp CHANGELOG.md "${BUILD_DIR}/CHANGELOG.md"
 sed "s|techfunways/reminders:latest|techfunways/reminders:${VERSION}|" deploy/docker-compose.yml > "${BUILD_DIR}/docker-compose.yml"
 cp deploy/docker-compose.latest.yml "${BUILD_DIR}/docker-compose.latest.yml"
+# 发行版附件里钉版本的 compose 用带版本号的文件名（docker-compose.v<版本>.yml），与 latest 一起上传。
+cp "${BUILD_DIR}/docker-compose.yml" "${BUILD_DIR}/docker-compose.${VERSION}.yml"
 
 # fnpack 构建用的是网关前缀版前端（VITE_BASE_PATH=/app/<包名>/），打完后恢复
 # 标准构建，避免开发服务器（make dev 直连端口模式）的静态资源被替换成前缀版。

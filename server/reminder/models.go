@@ -15,11 +15,16 @@ const (
 	// pushes into the WeChat client through 企业微信/微信插件) is the only
 	// official, reliable path. See sendWeChat for the payload contract.
 	ChannelWeChat = "wechat"
+	// ChannelBark delivers to the Bark push service (iOS). 用户在 Bark App 里
+	// 复制自己的推送地址或设备密钥：只填密钥走官方 api.day.app，填完整地址
+	// （官方或自部署 bark-server）则向对应服务器的 /push 发请求；地址校验见
+	// normalizeBarkTarget / barkBaseAndKey。
+	ChannelBark = "bark"
 )
 
 var supportedChannels = map[string]bool{
 	ChannelInApp: true, ChannelEmail: true, ChannelSMS: true,
-	ChannelFeishu: true, ChannelQQ: true, ChannelDingTalk: true, ChannelWeChat: true,
+	ChannelFeishu: true, ChannelQQ: true, ChannelDingTalk: true, ChannelWeChat: true, ChannelBark: true,
 }
 
 type List struct {
@@ -75,15 +80,36 @@ type Reminder struct {
 	// RepeatNotifyCount caps how many times one occurrence re-notifies before
 	// the chain stops on its own; 0 means unlimited (stop only on completion,
 	// edit or delete).
-	RepeatNotifyCount int               `gorm:"not null;default:0" json:"repeat_notify_count"`
-	CompletedAt       *time.Time        `gorm:"index:idx_reminders_user_completed" json:"completed_at"`
-	SnoozedUntil      *time.Time        `json:"snoozed_until"`
-	Position          int               `gorm:"not null;default:0" json:"position"`
-	Version           uint              `gorm:"not null;default:1" json:"version"`
-	CreatedAt         time.Time         `json:"created_at"`
-	UpdatedAt         time.Time         `json:"updated_at"`
-	DeletedAt         *time.Time        `gorm:"index" json:"-"`
-	Channels          []ReminderChannel `gorm:"foreignKey:ReminderID" json:"-"`
+	RepeatNotifyCount int `gorm:"not null;default:0" json:"repeat_notify_count"`
+	// AdvanceNotifyMinutes/Count 在到期前按固定周期提醒；0 表示关闭。
+	// 例如 DueAt=18:00、间隔 60 分钟、次数 3，会在 15:00/16:00/17:00 各提醒一次，
+	// 到期那次仍由普通 due 任务负责。已过去的提前槽位不补发。
+	AdvanceNotifyMinutes int `gorm:"not null;default:0" json:"advance_notify_minutes"`
+	AdvanceNotifyCount   int `gorm:"not null;default:0" json:"advance_notify_count"`
+	// WorkdaysOnly 只跳过周六/周日（Asia/Shanghai），不含法定节假日与调休。
+	// DueAt 保持逻辑时间不变，实际 run_at 顺延到下一工作日；提前任务落在周末
+	// 时跳过，若全部跳过则在前一工作日补一条。
+	WorkdaysOnly bool `gorm:"not null;default:false" json:"workdays_only"`
+	// TemplateID 选择通知文案模板；空值/未知值按 default 处理。
+	TemplateID string `gorm:"size:32;not null;default:default" json:"template_id"`
+	// RepeatAnchorAt 保存公历月/年循环的原始墙钟锚点，避免 Jan31→Feb28→Mar28、
+	// 闰日→平年→再平年逐次漂移。旧数据由迁移回填。
+	RepeatAnchorAt *time.Time `json:"repeat_anchor_at,omitempty"`
+	// ListName 仅用于文案渲染，不入库。
+	ListName string `gorm:"-" json:"-"`
+	// 以下字段仅在投递时由 DeliveryJob 注入，用于模板渲染，不入库。
+	JobID        uint              `gorm:"-" json:"-"`
+	JobKind      string            `gorm:"-" json:"-"`
+	JobSequence  int               `gorm:"-" json:"-"`
+	JobRunAt     time.Time         `gorm:"-" json:"-"`
+	CompletedAt  *time.Time        `gorm:"index:idx_reminders_user_completed" json:"completed_at"`
+	SnoozedUntil *time.Time        `json:"snoozed_until"`
+	Position     int               `gorm:"not null;default:0" json:"position"`
+	Version      uint              `gorm:"not null;default:1" json:"version"`
+	CreatedAt    time.Time         `json:"created_at"`
+	UpdatedAt    time.Time         `json:"updated_at"`
+	DeletedAt    *time.Time        `gorm:"index" json:"-"`
+	Channels     []ReminderChannel `gorm:"foreignKey:ReminderID" json:"-"`
 }
 
 type ReminderChannel struct {
@@ -145,16 +171,29 @@ type QQBindCode struct {
 }
 
 type DeliveryJob struct {
-	ID                uint       `gorm:"primarykey" json:"id"`
-	UserID            uint       `gorm:"not null;index" json:"-"`
-	ReminderID        uint       `gorm:"not null;uniqueIndex:idx_delivery_occurrence" json:"reminder_id"`
-	Channel           string     `gorm:"size:16;not null;uniqueIndex:idx_delivery_occurrence;index" json:"channel"`
-	ScheduledFor      time.Time  `gorm:"not null;uniqueIndex:idx_delivery_occurrence;index" json:"scheduled_for"`
-	RunAt             time.Time  `gorm:"not null;index:idx_delivery_due" json:"run_at"`
-	Status            string     `gorm:"size:16;not null;default:pending;index:idx_delivery_due" json:"status"`
+	ID           uint      `gorm:"primarykey" json:"id"`
+	UserID       uint      `gorm:"not null;index" json:"-"`
+	ReminderID   uint      `gorm:"not null;uniqueIndex:idx_delivery_occurrence" json:"reminder_id"`
+	Channel      string    `gorm:"size:16;not null;uniqueIndex:idx_delivery_occurrence;index" json:"channel"`
+	ScheduledFor time.Time `gorm:"not null;uniqueIndex:idx_delivery_occurrence;index" json:"scheduled_for"`
+	RunAt        time.Time `gorm:"not null;index:idx_delivery_due,priority:2" json:"run_at"`
+	Status       string    `gorm:"size:16;not null;default:pending;index:idx_delivery_due,priority:1;index:idx_delivery_status_locked,priority:1;index:idx_delivery_finalize,priority:1" json:"status"`
+	// Kind 区分 advance/due/repeat/daily/snooze；旧任务由迁移回填为 due。
+	Kind string `gorm:"size:16;not null;default:due" json:"kind"`
+	// Sequence 是提前提醒或逾期催办的序号；到期/每日/稍后为 0。
+	Sequence int `gorm:"not null;default:0" json:"sequence"`
+	// ReminderVersion 用于作废编辑前残留的陈旧任务。
+	ReminderVersion uint `gorm:"not null;default:1" json:"reminder_version"`
+	// OccurrenceAt 是任务所属的逻辑时间（dated=DueAt，daily=当日 HH:MM）。
+	OccurrenceAt *time.Time `json:"occurrence_at,omitempty"`
+	// FinalizedAt 非空表示投递成功后的后续排程已完成；succeeded 但为空表示
+	// 需要由调度器重试 finalize，绝不重新发送外部消息。
+	FinalizedAt *time.Time `gorm:"index:idx_delivery_finalize,priority:2" json:"finalized_at,omitempty"`
+	// SendStartedAt 在外部渠道发送前落库；崩溃后标记结果不确定而非盲目重发。
+	SendStartedAt     *time.Time `json:"send_started_at,omitempty"`
 	AttemptCount      int        `gorm:"not null;default:0" json:"attempt_count"`
 	NextAttemptAt     *time.Time `gorm:"index" json:"next_attempt_at,omitempty"`
-	LockedAt          *time.Time `json:"locked_at,omitempty"`
+	LockedAt          *time.Time `gorm:"index:idx_delivery_status_locked,priority:2" json:"locked_at,omitempty"`
 	WorkerID          string     `gorm:"size:64" json:"worker_id,omitempty"`
 	IdempotencyKey    string     `gorm:"size:64;not null;uniqueIndex" json:"idempotency_key"`
 	LastErrorCode     string     `gorm:"size:64" json:"last_error_code,omitempty"`

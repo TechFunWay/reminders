@@ -1,10 +1,11 @@
 # Reminder
 
 面向中国大陆用户的轻量多渠道提醒应用。界面借鉴移动端提醒工具的低学习成本，支持清单、
-今天/计划/全部/已完成视图、重复提醒、稍后提醒，以及站内、邮件、短信、飞书、QQ、钉钉和微信通知。
+今天/计划/全部/已完成视图、重复提醒、稍后提醒、到期前提前提醒、仅工作日提醒、通知文案模板，
+以及站内、邮件、短信、飞书、QQ、钉钉、微信和 Bark 通知。
 
 - 版本功能与修复记录见 [CHANGELOG.md](./CHANGELOG.md)。
-- 装好之后怎么用见 **[使用教程](docs/使用教程.md)**（v0.6.2 起教程已内置到应用里，左侧栏「使用教程」点开即可查看）。
+- 装好之后怎么用见 **[使用教程](docs/使用教程.md)**（应用内左侧栏「使用教程」已内置这份文档，点开即可查看）。
 
 如果这个项目对你有帮助，欢迎[支持作者](#支持作者)，微信收款码见文末。
 
@@ -14,13 +15,13 @@
 
 **这个程序没有桌面窗口，也不是双击就弹界面的软件。** 它启动后会在你的电脑上开一个「网站」，你用**浏览器**访问就能用。
 
-- 启动时弹出的**黑色命令行窗口就是服务本身**，用的时候别关它——关掉窗口，网站就停了。
+- **手动前台启动**时，黑色命令行窗口就是服务本身，关掉窗口网站就停；推荐用安装包自带的启动脚本，服务在后台运行，关闭终端不会停。
 - 双击 `reminder.exe` 之所以「没反应」，是因为它是**后台服务**，不带界面；请用下面 Windows 一节的 `启动.bat`，或手动在命令行里启动。
 - 第一次打开要**注册**，第一个注册的账号自动成为**管理员**。
 
 > ⚠️ **两个必须知道的坑**：
 > 1. **二进制文件名是 `reminder`（少一个 s），不是 `reminders`**；但压缩包/飞牛包名是 `techfunway-reminders`。启动时写错了会提示「找不到文件」。
-> 2. 本机压缩包里，前端网页放在 `static\dist` 文件夹里，而程序默认在当前目录找网页。启动时**一定要带 `-web-dir ./static/dist`**（Windows 写 `-web-dir .\static\dist`），否则会「能启动、但浏览器打开是 404 白页」。
+> 2. 本机压缩包里，前端网页放在 `static\dist` 文件夹里。**推荐用安装包自带的 `启动.bat` / `setup.sh`**，它们会自动配置前端目录；只有手动运行 `reminder` 时才需要带 `-web-dir ./static/dist`（Windows 写 `-web-dir .\static\dist`）。
 > 下面每一处命令都替你带好了，照抄即可。
 
 ### 1. 选一种安装方式
@@ -49,6 +50,18 @@
 - `.zip` 是 Windows 包，`.tar.gz` 是 macOS / Linux 包，`.fpk` 是飞牛安装包
 - 文件名里的 `v0.5.0` 只是举例，**以 Releases 页面最新版本号为准**
 
+### 安装包自带的启动脚本（推荐）
+
+从 v0.6.2 测试包起，三平台安装包都带后台守护脚本，不用再自己记参数：
+
+| 系统 | 首次配置并启动 | 以后启动 | 停止 / 重启 / 状态 |
+|---|---|---|---|
+| Windows | 双击 `启动.bat`（首次自动进入配置） | 双击 `启动.bat` | `停止.bat` / `restart.bat` / `status.bat` |
+| macOS / Linux | `./setup.sh` | `./start.sh` | `./stop.sh` / `./restart.sh` / `./status.sh` |
+
+配置保存在同目录 `reminders.config.json`，数据默认在 `data/`，日志在 `data/logs/service.log`。
+`setup.sh` / `setup.bat` 可随时重新配置；Windows/macOS 默认启动后打开浏览器。
+
 ### 2. 方式一：Windows
 
 1. **下载** `techfunway-reminders-v<版本>-windows-amd64.zip`。
@@ -61,17 +74,9 @@
        └── dist\        ← 前端网页，缺了浏览器只会显示 404
    ```
 
-3. **推荐做法：做一个启动脚本**（直接解决「双击没反应」和「打开 404」两个坑）。在解压出来的目录里，右键 → 新建 → 文本文档 → 粘贴下面内容 → 保存 → 把文件名连同扩展名改成 `启动.bat` → **以后双击它就能启动**：
+3. **推荐：双击安装包自带的 `启动.bat`**。第一次会逐项询问监听地址、端口、数据目录等，直接回车全部用默认值即可；配置完成后后台启动并打开浏览器。以后双击同一个文件即可启动。
 
-   ```bat
-   @echo off
-   cd /d "%~dp0"
-   start "" http://localhost:8906
-   reminder.exe -data-dir .\data -web-dir .\static\dist
-   pause
-   ```
-
-   四行在干什么：`cd /d "%~dp0"` 切到脚本所在目录；`start` 打开浏览器；第三行启动服务（`-data-dir .\data` 把数据存到 `data` 文件夹，`-web-dir .\static\dist` 指定网页目录）；`pause` 让窗口在出错时不闪退，方便看报错。
+   想改配置就运行 `setup.bat`；停止服务用 `停止.bat`。
 
 4. **或者手动启动**：在解压目录的地址栏输入 `cmd` 回车（在该目录打开命令行），然后输入：
 
@@ -82,7 +87,7 @@
    > Windows 里要写 `reminder.exe`，**不要写 `./reminder.exe`**（`./` 是 macOS / Linux 的写法），也别写成 `reminders.exe`（多了 s 会找不到文件）。
 5. **成功的样子**：这个应用默认把日志写进 `data\logs`，黑色窗口里可能看不到字，**这是正常的**；打开浏览器能进就是成功了。想看实时日志，就在命令最后加 `-log-console`。
 6. **打开使用**：浏览器地址栏输入 <http://localhost:8906>，先点「注册」建管理员账号。
-7. **关闭服务**：在那个黑色窗口按 `Ctrl + C`，或直接关掉窗口。
+7. **关闭服务**：推荐双击 `停止.bat`；如果是手动前台启动，才在黑色窗口按 `Ctrl + C`。
 8. **让手机也能访问**：见[常见问题](#9-常见问题)里的「手机怎么访问」。
 
 ### 3. 方式二：macOS
@@ -93,10 +98,11 @@
 4. **启动**：打开「终端」，`cd` 到解压出来的目录，执行：
 
    ```bash
-   ./reminder -data-dir ./data -web-dir ./static/dist
+   ./setup.sh
    ```
 
-   > 偷懒写法：在访达里把文件夹拖进终端窗口，会自动填好路径。
+   直接回车使用默认配置，完成后后台启动并打开浏览器。以后用 `./start.sh` 启动、`./stop.sh` 停止。
+   > 也可以手动前台运行：`./reminder -data-dir ./data -web-dir ./static/dist`。
 5. **打开使用**：浏览器访问 <http://localhost:8906>。（终端没有字也是正常的，日志在 `data/logs`；想看得更清楚就加 `-log-console`。）
 
 ### 4. 方式三：Linux
@@ -110,14 +116,14 @@
    chmod +x reminder      # 不写这步会报 Permission denied
    ```
 
-3. **前台试跑**：`./reminder -data-dir ./data -web-dir ./static/dist`，浏览器能打开就说明没问题，`Ctrl + C` 停掉。
+3. **推荐后台启动**：`./setup.sh`，直接回车用默认值；之后 `./start.sh` / `./stop.sh` / `./status.sh` 管理服务。也可以前台试跑：`./reminder -data-dir ./data -web-dir ./static/dist`，`Ctrl + C` 停掉。
 4. **后台常驻（systemd）**：新建 `/etc/systemd/system/reminders.service`：
 
    ```ini
    [Unit]
    Description=Reminder 提醒事项
    After=network.target
-
+   
    [Service]
    Type=simple
    WorkingDirectory=/opt/reminders
@@ -125,7 +131,7 @@
    Restart=always
    RestartSec=3
    User=reminders
-
+   
    [Install]
    WantedBy=multi-user.target
    ```
@@ -151,37 +157,37 @@
        ports:
          - "8906:8906"             # 左边是本机端口，右边是容器内端口，别改右边
        volumes:
-         - techfunway-reminders-data:/app/data  # 数据卷：数据库 / 上传 / 日志都在这里
+         - ./data:/app/data        # 数据目录：数据库 / 上传 / 日志都在本目录的 data 文件夹里
        environment:
          - ENV=release
          - DATA_DIR=/app/data
        command: ["-data-dir", "/app/data", "-web-dir", "./static/dist", "-device-type", "docker"]   # 镜像内前端在 static/dist，已替你带好
        restart: unless-stopped
-
-   volumes:
-     techfunway-reminders-data:
    ```
 
    ```bash
-   docker compose up -d        # 启动
+   docker compose up -d        # 启动（会自动在本目录创建 data 文件夹）
    docker compose logs -f      # 看日志，Ctrl+C 退出查看（不会停服务）
-   docker compose down         # 停止（数据在 techfunway-reminders-data 卷里，不会丢）
+   docker compose down         # 停止（数据在 ./data 文件夹里，不会丢）
    docker compose pull && docker compose up -d   # 升级
    ```
+
+   旧版用的是命名卷 `techfunway-reminders-data`，升级到本版想保留旧数据，先在发行目录执行一次迁移再启动：
+   `docker run --rm -v techfunway-reminders-data:/from -v "$PWD/data":/to alpine sh -c 'cp -a /from/. /to/'`
 
 3. **或者一条命令**：
 
    ```bash
    docker run -d --name techfunway-reminders \
      -p 8906:8906 \
-     -v techfunway-reminders-data:/app/data \
+     -v "$PWD/data:/app/data" \
      -e ENV=release -e DATA_DIR=/app/data \
      --restart unless-stopped \
      techfunways/reminders:latest
    ```
 
 4. **端口被占用**：改冒号**左边**的数字，例如 `-p 18906:8906`，然后访问 `http://localhost:18906`。改右边（容器内端口）会导致打不开，这是最常见的错误。
-5. **数据在哪**：用的是命名卷 `techfunway-reminders-data`，`docker volume inspect techfunway-reminders-data` 能看到宿主机实际路径。**删容器不丢数据，删卷才丢。**
+5. **数据在哪**：默认放在 compose 文件同级的 `./data` 文件夹里，里面是数据库、上传文件和日志，看得见、好备份。**升级别删它；彻底清空重装要先 `docker compose down`，再手动删除这个文件夹**（`docker compose down -v` 不会删除绑定目录）。
 
 ### 6. 方式五：飞牛 fnOS（应用中心安装包）
 
@@ -198,6 +204,7 @@
 
 | 参数 | 默认值 | 是干什么的 | 什么时候需要改 |
 |---|---|---|---|
+| `-host` | 空（自动） | 直连端口监听地址。留空只绑本机 `127.0.0.1` 和本机各网卡的局域网 IPv4，**不监听 IPv6 全地址**（飞牛上架要求） | 一般不用改。只允许本机填 `127.0.0.1`；确实需要公网可达（全部 IPv4+IPv6，有暴露风险）填 `0.0.0.0`；飞牛包在「运行配置 → 监听地址」填 |
 | `-port` | `8906` | 服务监听哪个端口，就是浏览器地址里 `:` 后面那个数字 | 端口被别的软件占用时改，例如 `-port 18906`，然后访问 `http://localhost:18906` |
 | `-data-dir` | `./data` | **所有数据都放这个文件夹**：数据库、上传的图片、日志 | 想把数据放到别的盘（如 NAS 存储空间、D 盘）时改 |
 | `-web-dir` | `./`（当前目录） | 前端网页所在目录。程序会到这里找 `index.html` | **本机压缩包请显式写 `-web-dir ./static/dist`**，否则打开 404；Docker 镜像内也是 `./static/dist`（compose 已带） |
@@ -220,6 +227,7 @@
 
 | 环境变量 | 对应参数 | 说明 |
 |---|---|---|
+| `HOST` | `-host` | 监听地址 |
 | `PORT` | `-port` | 监听端口 |
 | `DATA_DIR` | `-data-dir` | 数据目录 |
 | `DB_PATH` | 无 | 直接指定数据库文件路径（默认 `<数据目录>/db/reminder.db`） |
@@ -332,10 +340,11 @@ make start
 
 ## 核心能力
 
-- 默认清单和自定义清单；
-- 今天、计划、全部、已完成智能视图；
+- 默认清单和自定义清单，自定义清单可删除（提醒自动移到默认清单）；
+- 今天、计划、时间线、全部、已完成智能视图；
 - 快捷新增、编辑、删除、完成、恢复；
-- 每天、每周、每月、每年重复；
+- 每天、每周、每月、每年重复，支持每 N 天/周/月/年与总次数上限、农历循环；
+- 到期前按周期提前提醒、仅工作日提醒、五种通知文案模板；
 - 稍后 10 分钟提醒；
 - 持久化投递任务、幂等领取、失败分类和最多三次重试；
 - 站内通知中心；
@@ -345,6 +354,7 @@ make start
 - QQ 机器人主动单聊；
 - 钉钉个人群自定义机器人；
 - 微信提醒（企业微信群机器人，可同步到手机微信）；
+- Bark 推送（iOS，支持官方 api.day.app 与自部署 bark-server）；
 - 浅色/深色主题和响应式手机界面。
 
 ## 外部渠道配置

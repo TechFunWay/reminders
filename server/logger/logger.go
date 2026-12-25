@@ -67,6 +67,9 @@ func Init(logDir string, retentionDays int, mirrorToConsole bool) error {
 
 	// Always start the ticker so that a later admin change from 0 → N
 	// takes effect without a restart.
+	// 捕获当前实例，避免测试或重复初始化时 Close 把全局 l 置空后，
+	// 旧清理协程仍在 select 里解引用 l.done 触发空指针。
+	state := l
 	go func() {
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
@@ -76,7 +79,7 @@ func Init(logDir string, retentionDays int, mirrorToConsole bool) error {
 				if days := currentRetention(retentionDays); days > 0 {
 					cleanOldLogs(logDir, days)
 				}
-			case <-l.done:
+			case <-state.done:
 				return
 			}
 		}

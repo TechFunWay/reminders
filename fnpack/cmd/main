@@ -19,9 +19,35 @@ log_msg() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> ${LOG_FILE}
 }
 
+process_alive() {
+    [ -r "${PID_FILE}" ] || return 1
+    local pid
+    pid=$(head -n 1 "${PID_FILE}" | tr -d "[:space:]")
+    [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+}
+
+probe_ready() {
+    command -v curl >/dev/null 2>&1 || return 1
+    local body
+    body=$(curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null) || return 1
+    printf "%s" "${body}" | grep -q '"status":"ok"' && printf "%s" "${body}" | grep -q '"code":0'
+}
+
+wait_ready() {
+    local limit="${1:-60}" count=0
+    while [ "${count}" -lt "${limit}" ]; do
+        process_alive || return 1
+        probe_ready && return 0
+        sleep 1
+        count=$((count + 1))
+    done
+    return 1
+}
+
 start_process() {
-    if status; then
-        return 0
+    if process_alive; then
+        wait_ready 20
+        return $?
     fi
 
     mkdir -p "${DATA_DIR}/db" "${DATA_DIR}/uploads" "${DATA_DIR}/logs"
@@ -30,6 +56,8 @@ start_process() {
     # Optional runtime tuning collected by wizard/config. Values persist as
     # environment variables; only forward them when set so defaults apply otherwise.
     local extra_args=()
+    # 监听地址：留空走安全默认（本机回环 + 局域网 IPv4，不监听 IPv6 全地址）；0.0.0.0 才是显式放开全部地址（含 IPv6）。
+    [ -n "${wizard_host}" ] && extra_args+=(-host "${wizard_host}")
     [ -n "${wizard_rate_limit}" ] && extra_args+=(-rate-limit "${wizard_rate_limit}")
     [ -n "${wizard_cors_origin}" ] && extra_args+=(-cors-origin "${wizard_cors_origin}")
     [ -n "${wizard_log_retention_days}" ] && extra_args+=(-log-retention-days "${wizard_log_retention_days}")
@@ -39,7 +67,8 @@ start_process() {
     cd "${APP_DIR}"
     ./reminder \
         -data-dir "${DATA_DIR}" \
-        -web-dir "${WEB_DIR}" \
+        -web-dir "${APP_DIR}/www" \
+        -gateway-web-dir "${WEB_DIR}" \
         -port "${PORT}" \
         -device-type fnos \
         -fnos-app \
@@ -49,7 +78,12 @@ start_process() {
 
     printf "%s" "$!" > ${PID_FILE}
     log_msg "提醒事项 started with pid $!"
-    return 0
+    if wait_ready 60; then
+        log_msg "service is ready"
+        return 0
+    fi
+        log_msg "service did not become ready within 60s"
+        return 1
 }
 
 stop_process() {
@@ -100,7 +134,7 @@ check_process() {
 status() {
     if [ -f "${PID_FILE}" ]; then
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
-        if check_process "${pid}"; then
+        if check_process "${pid}" && probe_ready; then
             return 0
         else
             rm -f "${PID_FILE}"

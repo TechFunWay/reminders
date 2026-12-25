@@ -18,7 +18,7 @@
           class="w-14"
           aria-label="循环间隔"
           @change="applyInterval"
-          @keydown.enter="applyInterval"
+          @keydown.enter.prevent="applyInterval"
         />
         <span class="shrink-0 text-[11px] font-semibold text-muted-foreground">{{ unitLabel }}</span>
       </template>
@@ -38,7 +38,7 @@
           class="w-16"
           aria-label="循环次数"
           @change="applyCount"
-          @keydown.enter="applyCount"
+          @keydown.enter.prevent="applyCount"
         />
         <span class="shrink-0 text-[11px] font-semibold text-muted-foreground">次</span>
       </template>
@@ -156,6 +156,6 @@ function applyCount() {
 </script>
 
 <style scoped>
-select { @apply h-9 w-full rounded-xl border border-border bg-surface px-2 text-xs font-medium text-foreground outline-none focus:border-brand-500/50; }
-input { @apply h-9 rounded-xl border border-border bg-surface px-2 text-xs font-medium text-foreground outline-none focus:border-brand-500/50; }
+select { @apply h-9 w-full rounded-xl border border-border bg-surface px-2 text-base font-medium text-foreground outline-none focus:border-brand-500/50 sm:text-xs; }
+input { @apply h-9 rounded-xl border border-border bg-surface px-2 text-base font-medium text-foreground outline-none focus:border-brand-500/50 sm:text-xs; }
 </style>

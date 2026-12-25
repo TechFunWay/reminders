@@ -150,7 +150,22 @@ func Start() {
 		os.Exit(1)
 	}
 
-	r := NewRouter(cfg, db, jwtSecret)
+	directCfg := cfg
+	directCfg.FnOSApp = false
+	directCfg.GatewaySocket = ""
+	directCfg.GatewayPrefix = ""
+	directCfg.GatewayWebDir = ""
+	directRouter := NewRouter(directCfg, db, jwtSecret)
+
+	var gatewayRouter *gin.Engine
+	if cfg.FnOSApp {
+		gatewayCfg := cfg
+		if gatewayCfg.GatewayWebDir == "" {
+			gatewayCfg.GatewayWebDir = gatewayCfg.WebDir
+		}
+		gatewayCfg.WebDir = gatewayCfg.GatewayWebDir
+		gatewayRouter = NewRouter(gatewayCfg, db, jwtSecret)
+	}
 
 	// 匿名使用统计心跳：-disable-stats / DISABLE_STATS=1 可完全退出，
 	// 运行时也可由管理员通过 stats_enabled 配置关闭。
@@ -196,9 +211,11 @@ func Start() {
 
 	// 路由就绪：按监听器类型绑定最终处理器，并放行初始化期间挂起的请求。
 	for i, gate := range readyGates {
-		handler := http.Handler(r)
-		if !listeners[i].IsFnOSGateway {
-			handler = newDirectHandler(r, cfg)
+		var handler http.Handler = directRouter
+		if listeners[i].IsFnOSGateway {
+			handler = gatewayRouter
+		} else {
+			handler = stripGatewayHeaders(handler)
 		}
 		gate.activate(handler)
 	}
@@ -281,17 +298,14 @@ func (g *readyGate) activate(final http.Handler) {
 	close(g.wait)
 }
 
-func newDirectHandler(handler http.Handler, cfg config.Config) http.Handler {
-	if !cfg.FnOSApp {
-		return handler
-	}
-	prefix := strings.TrimSuffix(cfg.GatewayPrefix, "/") + "/"
+func stripGatewayHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" {
-			http.Redirect(w, r, prefix, http.StatusTemporaryRedirect)
-			return
+		for name := range r.Header {
+			if strings.HasPrefix(strings.ToLower(name), "x-trim-") {
+				delete(r.Header, name)
+			}
 		}
-		handler.ServeHTTP(w, r)
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -318,33 +332,57 @@ func newHTTPServer(handler http.Handler, fnOSGateway bool) *http.Server {
 }
 
 func listen(cfg config.Config) ([]listenerBinding, error) {
-	tcpListener, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
-	if err != nil {
-		return nil, err
+	listeners := make([]listenerBinding, 0, 3)
+	closeListeners := func() {
+		for _, l := range listeners {
+			l.Listener.Close()
+		}
 	}
-	listeners := []listenerBinding{{Listener: tcpListener}}
+	port := strconv.Itoa(cfg.Port)
+	host := strings.TrimSpace(cfg.Host)
+	if host == "" {
+		// 默认：只绑本机回环 + 局域网 IPv4，不监听 IPv6 全地址。
+		for _, h := range defaultTCPListenHosts() {
+			addr := net.JoinHostPort(h, port)
+			l, err := net.Listen("tcp4", addr)
+			if err != nil {
+				closeListeners()
+				return nil, fmt.Errorf("listen on %s: %w", addr, err)
+			}
+			listeners = append(listeners, listenerBinding{Listener: l})
+		}
+	} else {
+		// 显式监听地址按原样处理：填 0.0.0.0 时 Go 在 Linux 上仍会建 IPv6 双栈监听
+		// （[::]:端口，IPv4 也能连），这就是用户要的「公网 IPv6 可达」开关；
+		// 不要用 :: 来表达全部地址。
+		l, err := net.Listen("tcp", net.JoinHostPort(host, port))
+		if err != nil {
+			return nil, err
+		}
+		listeners = append(listeners, listenerBinding{Listener: l})
+	}
 	if !cfg.FnOSApp {
 		return listeners, nil
 	}
 	if cfg.GatewaySocket == "" {
-		tcpListener.Close()
+		closeListeners()
 		return nil, fmt.Errorf("-fnos-app requires -gateway-socket")
 	}
 	if !strings.HasPrefix(cfg.GatewayPrefix, "/app/") {
-		tcpListener.Close()
+		closeListeners()
 		return nil, fmt.Errorf("-gateway-prefix must begin with /app/")
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.GatewaySocket), 0755); err != nil {
-		tcpListener.Close()
+		closeListeners()
 		return nil, fmt.Errorf("create gateway socket directory: %w", err)
 	}
 	if err := os.Remove(cfg.GatewaySocket); err != nil && !os.IsNotExist(err) {
-		tcpListener.Close()
+		closeListeners()
 		return nil, fmt.Errorf("remove stale gateway socket: %w", err)
 	}
 	listener, err := net.Listen("unix", cfg.GatewaySocket)
 	if err != nil {
-		tcpListener.Close()
+		closeListeners()
 		return nil, fmt.Errorf("listen on gateway socket: %w", err)
 	}
 	return append(listeners, listenerBinding{Listener: listener, IsFnOSGateway: true}), nil
@@ -384,6 +422,25 @@ func NewRouter(cfg config.Config, db *gorm.DB, jwtSecret string) *gin.Engine {
 	// （window.__FNOS_GATEWAY__ = "__FNOS_GATEWAY_FLAG__" === "true"），
 	// 这样开发服务器不替换时它就是 false，也不会误伤属性名。
 	serveSPA := func(c *gin.Context) {
+		requestPath := c.Request.URL.Path
+		prefix := strings.TrimSuffix(cfg.GatewayPrefix, "/")
+		if requestPath == "/api" || strings.HasPrefix(requestPath, "/api/") || requestPath == prefix+"/api" || strings.HasPrefix(requestPath, prefix+"/api/") || (!cfg.FnOSApp && requestPath == "/fnos-entry.html") {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		if cfg.FnOSApp {
+			if requestPath == prefix {
+				http.Redirect(c.Writer, c.Request, prefix+"/", http.StatusMovedPermanently)
+				return
+			}
+			if !strings.HasPrefix(requestPath, prefix+"/") {
+				c.Status(http.StatusNotFound)
+				return
+			}
+		} else if requestPath == "/app" || strings.HasPrefix(requestPath, "/app/") {
+			c.Status(http.StatusNotFound)
+			return
+		}
 		if path.Ext(c.Request.URL.Path) != "" {
 			c.Status(http.StatusNotFound)
 			return
@@ -399,7 +456,7 @@ func NewRouter(cfg config.Config, db *gorm.DB, jwtSecret string) *gin.Engine {
 	}
 	if cfg.WebDir != "" {
 		r.NoRoute(serveSPA)
-		r.GET("/", serveSPA)
+		appGroup.GET("/", serveSPA)
 	}
 
 	api.GET("/version", func(c *gin.Context) {
@@ -494,18 +551,20 @@ func NewRouter(cfg config.Config, db *gorm.DB, jwtSecret string) *gin.Engine {
 		// Gateway trampoline: served on the gateway prefix with the real
 		// service port injected, it exchanges the fnOS gateway session for a
 		// one-time ticket and sends the browser to the plain TCP listener.
-		appGroup.GET("/fnos-entry.html", func(c *gin.Context) {
-			data, err := os.ReadFile(filepath.Join(cfg.WebDir, "fnos-entry.html"))
-			if err != nil {
-				c.String(http.StatusNotFound, "未找到飞牛登录跳板页")
-				return
-			}
-			page := strings.ReplaceAll(string(data), "__APP_PORT__", strconv.Itoa(cfg.Port))
-			// 跳板页协议随版本演进，绝不缓存：旧版缓存会按旧协议对话导致
-			// 授权卡死（v0.6.2 的教训）。
-			c.Header("Cache-Control", "no-store")
-			c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
-		})
+		if cfg.FnOSApp {
+			appGroup.GET("/fnos-entry.html", func(c *gin.Context) {
+				data, err := os.ReadFile(filepath.Join(cfg.WebDir, "fnos-entry.html"))
+				if err != nil {
+					c.String(http.StatusNotFound, "未找到飞牛登录跳板页")
+					return
+				}
+				page := strings.ReplaceAll(string(data), "__APP_PORT__", strconv.Itoa(cfg.Port))
+				// 跳板页协议随版本演进，绝不缓存：旧版缓存会按旧协议对话导致
+				// 授权卡死（v0.6.2 的教训）。
+				c.Header("Cache-Control", "no-store")
+				c.Data(http.StatusOK, "text/html; charset=utf-8", []byte(page))
+			})
+		}
 	}
 
 	return r

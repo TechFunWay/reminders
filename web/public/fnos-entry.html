@@ -100,7 +100,7 @@
     // 局域网直连地址。
     let returnBase = appBase;
     if (!returnBase && portValid) {
-      returnBase = 'http://' + window.location.hostname + ':' + servicePort + base;
+      returnBase = 'http://' + window.location.hostname + ':' + servicePort + '/';
     }
     // 弹窗模式要求能定位打开者源（postMessage 目标），否则按整页处理——
     // 带 * 目标源投递票据有泄漏风险，宁可用导航交付。
